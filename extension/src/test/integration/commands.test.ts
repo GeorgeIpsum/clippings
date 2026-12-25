@@ -30,8 +30,8 @@ describe('every command', function () {
     await treeBecomes(api, DEFAULT_TREE);
   });
 
-  it('registers the 37 declared and 3 registration-only commands', async () => {
-    assert.equal(declared.length, 37);
+  it('registers the 39 declared and 3 registration-only commands', async () => {
+    assert.equal(declared.length, 39);
     const registered = new Set(await vscode.commands.getCommands(true));
     for (const id of [...declared, ...REGISTRATION_ONLY]) assert.ok(registered.has(id), id);
   });
@@ -53,6 +53,9 @@ describe('every command', function () {
     for (const id of ['groupBySubTag', 'ungroupBySubTag', 'expand', 'collapse', 'refresh', 'stopScan']) {
       await run(`clippings.${id}`);
     }
+    // Three steps of the cycle end on the style it started from.
+    for (let i = 0; i < 3; i++) await run('clippings.cycleViewStyle');
+    for (let i = 0; i < 2; i++) await run('clippings.toggleTreeExpansion');
     api.test.prompts.script(undefined);
     await run('clippings.filter');
     await run('clippings.filterClear');

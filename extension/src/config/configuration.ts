@@ -77,3 +77,24 @@ export function effectiveView(tree: Pick<Tree, keyof EffectiveView>, state: View
     groupedBySubTag: state.groupedBySubTag ?? tree.groupedBySubTag,
   };
 }
+
+/**
+ * The view style after `view` in the cycle tree -> flat -> tags only -> tree.
+ * `flat && tagsOnly`, which only the settings can give, counts as tags only,
+ * because that is what the server renders (it tests `tagsOnly` first). Only
+ * `true` counts as on: the server rejects a configuration with a non-boolean
+ * here and renders the defaults.
+ */
+export function nextViewStyle(view: Pick<EffectiveView, 'flat' | 'tagsOnly'>): { flat: boolean; tagsOnly: boolean } {
+  if (view.tagsOnly === true) return { flat: false, tagsOnly: false };
+  if (view.flat === true) return { flat: false, tagsOnly: true };
+  return { flat: true, tagsOnly: false };
+}
+
+/**
+ * What Toggle Tree Expansion writes to `expanded` from `view`. Only `true`
+ * counts as expanded, for the reason `nextViewStyle` gives.
+ */
+export function nextExpanded(view: Pick<EffectiveView, 'expanded'>): boolean {
+  return view.expanded !== true;
+}

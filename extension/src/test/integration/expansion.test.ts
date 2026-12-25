@@ -57,6 +57,58 @@ describe('expand and collapse', () => {
     assert.ok(api.test.tree.epoch > epoch);
   });
 
+  const flips = 'Toggle Tree Expansion expands a collapsed tree and collapses an expanded one, each under a new epoch';
+  it(flips, async () => {
+    let epoch = api.test.tree.epoch;
+    await vscode.commands.executeCommand('clippings.toggleTreeExpansion');
+    const items = await allContainers(api, 'expanded');
+    assert.equal(api.test.viewState().expanded, true);
+    assert.ok(api.test.tree.epoch > epoch);
+    for (const item of items) assert.equal(item.itemId, `${api.test.tree.epoch}/${item.id}`);
+    epoch = api.test.tree.epoch;
+    await vscode.commands.executeCommand('clippings.toggleTreeExpansion');
+    await allContainers(api, 'collapsed');
+    assert.equal(api.test.viewState().expanded, false);
+    assert.ok(api.test.tree.epoch > epoch);
+  });
+
+  it('Toggle Tree Expansion follows the flag, not nodes opened by hand', async () => {
+    const [, root] = await api.test.tree.items();
+    assert.ok(root);
+    await api.test.tree.view.reveal(root.id, { expand: true, focus: false, select: false });
+    await waitFor('the root expanded', async () => (await api.test.tree.items())[1]?.state === 'expanded', [
+      api.test.tree.view.onDidExpandElement,
+    ]);
+    assert.equal(api.test.viewState().expanded, false, 'opening a node does not set the flag');
+    await vscode.commands.executeCommand('clippings.toggleTreeExpansion');
+    await allContainers(api, 'expanded');
+    await vscode.commands.executeCommand('clippings.toggleTreeExpansion');
+    await allContainers(api, 'collapsed');
+  });
+
+  it('two toggles nobody waited for end in the original state under a new epoch', async () => {
+    const epoch = api.test.tree.epoch;
+    const toggle = () => vscode.commands.executeCommand('clippings.toggleTreeExpansion');
+    await Promise.all([toggle(), toggle()]);
+    assert.equal(api.test.viewState().expanded, false);
+    await waitFor('a new epoch', () => api.test.tree.epoch > epoch, [api.test.tree.onDidChange]);
+    await allContainers(api, 'collapsed');
+  });
+
+  it('Toggle Tree Expansion still runs through executeCommand when nothing is collapsible', async () => {
+    await vscode.commands.executeCommand('clippings.showTagsOnlyView');
+    try {
+      assert.equal(api.test.contextKeys()['clippings-collapsible'], false);
+      await vscode.commands.executeCommand('clippings.toggleTreeExpansion');
+      assert.equal(api.test.viewState().expanded, true);
+      await vscode.commands.executeCommand('clippings.toggleTreeExpansion');
+      assert.equal(api.test.viewState().expanded, false);
+    } finally {
+      await vscode.commands.executeCommand('clippings.showTreeView');
+    }
+    await treeBecomes(api, DEFAULT_TREE);
+  });
+
   it('records expanding and collapsing one node on the client', async () => {
     const [, root] = await api.test.tree.items();
     assert.ok(root);

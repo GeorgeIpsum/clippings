@@ -13,9 +13,14 @@ export interface Buttons {
   refresh: boolean;
   expand: boolean;
   export: boolean;
+  cycleViewStyle: boolean;
+  toggleExpansion: boolean;
 }
 
-/** todo-tree's defaults for `tree.buttons.*`. */
+/**
+ * Defaults for `tree.buttons.*`. The first nine are todo-tree's; the last two
+ * are Clippings' own buttons, off by default.
+ */
 export const DEFAULT_BUTTONS: Buttons = {
   reveal: true,
   scanMode: false,
@@ -26,6 +31,8 @@ export const DEFAULT_BUTTONS: Buttons = {
   refresh: true,
   expand: true,
   export: false,
+  cycleViewStyle: false,
+  toggleExpansion: false,
 };
 
 export function buttons(settings: Settings): Buttons {

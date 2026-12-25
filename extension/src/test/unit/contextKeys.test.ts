@@ -35,7 +35,7 @@ function settings(tree: object = {}, viewState: Partial<PersistedViewState> = {}
 describe('context keys', () => {
   it('reflects the default settings', () => {
     const v = contextValues(settings(), undefined);
-    assert.equal(Object.keys(v).length, 22);
+    assert.equal(Object.keys(v).length, 24);
     assert.equal(v['clippings-show-reveal-button'], false, 'track file hides the reveal button');
     assert.equal(v['clippings-show-view-style-button'], true);
     assert.equal(v['clippings-show-export-button'], false);
@@ -46,6 +46,8 @@ describe('context keys', () => {
     assert.equal(v['clippings-scan-mode'], 'workspace');
     assert.equal(v['clippings-has-sub-tags'], false);
     assert.equal(v['clippings-is-empty'], false);
+    assert.equal(v['clippings-show-cycle-view-style-button'], false);
+    assert.equal(v['clippings-show-toggle-expansion-button'], false);
   });
 
   it('reflects buttons, view state, filters and status', () => {
@@ -67,14 +69,36 @@ describe('context keys', () => {
     assert.equal(v['clippings-is-empty'], true);
   });
 
+  it('keeps each button under its own setting', () => {
+    const on = contextValues(settings({ buttons: { cycleViewStyle: true, toggleExpansion: true } }), undefined);
+    assert.equal(on['clippings-show-cycle-view-style-button'], true);
+    assert.equal(on['clippings-show-toggle-expansion-button'], true);
+    assert.equal(on['clippings-show-view-style-button'], true, 'the old button stays');
+    assert.equal(on['clippings-show-expand-button'], true, 'the old button stays');
+
+    const only = contextValues(
+      settings({ buttons: { viewStyle: false, expand: false, cycleViewStyle: true, toggleExpansion: true } }),
+      undefined,
+    );
+    assert.equal(only['clippings-show-view-style-button'], false);
+    assert.equal(only['clippings-show-expand-button'], false);
+    assert.equal(only['clippings-show-cycle-view-style-button'], true);
+
+    const bad = contextValues(settings({ buttons: { cycleViewStyle: 'yes', toggleExpansion: 1 } }), undefined);
+    assert.equal(bad['clippings-show-cycle-view-style-button'], false);
+    assert.equal(bad['clippings-show-toggle-expansion-button'], false);
+  });
+
   it('only reports keys whose values changed', () => {
     assert.deepEqual(changedValues({ a: true, b: 'x' }, { a: true, b: 'y', c: false }), { b: 'y', c: false });
   });
 });
 
 describe('client-only settings', () => {
-  it('fills missing buttons with todo-tree defaults and ignores bad values', () => {
+  it('fills missing buttons with the defaults and ignores bad values', () => {
     assert.deepEqual(buttons(settings()), DEFAULT_BUTTONS);
+    assert.equal(DEFAULT_BUTTONS.cycleViewStyle, false);
+    assert.equal(DEFAULT_BUTTONS.toggleExpansion, false);
     assert.equal(buttons(settings({ buttons: { scanMode: true, filter: 'no' } })).scanMode, true);
     assert.equal(buttons(settings({ buttons: { filter: 'no' } })).filter, true);
   });
