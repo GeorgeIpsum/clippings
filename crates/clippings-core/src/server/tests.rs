@@ -111,11 +111,17 @@ fn next_walk(s: &Server) -> Work {
     }
 }
 
-fn walk(generation: u64, roots: Vec<PathBuf>, outcome: Result<WalkOutcome, String>) -> Work {
+fn walk(
+    generation: u64,
+    roots: Vec<PathBuf>,
+    outcome: Result<WalkOutcome, String>,
+    elapsed: Duration,
+) -> Work {
     Work::Walk {
         generation,
         roots,
         outcome,
+        elapsed,
     }
 }
 
@@ -246,7 +252,8 @@ fn ignore_file_events_rescan_only_when_they_can_matter() {
 fn file_events_during_a_walk_survive_its_application() {
     let (_t, root) = workspace();
     let (mut s, _rx) = server(&root, json!({}), Arc::new(NativeFs));
-    s.full_rescan();
+    let now = Instant::now();
+    s.full_rescan(ScanTrigger::Refresh, now);
     let w = next_walk(&s);
 
     write(&root.join("c.ts"), "// TODO created\n");
@@ -281,16 +288,21 @@ fn file_events_during_a_walk_survive_its_application() {
 
     // A new generation forgets paths touched during the one it replaced:
     // its walk started after those events, so it applies in full.
-    s.full_rescan();
+    s.full_rescan(ScanTrigger::Refresh, now);
     write(
         &root.join("e.ts"),
         "// TODO touched in the old generation\n",
     );
     events(&mut s, &[(&root.join("e.ts"), p::FILE_CREATED)]);
-    s.full_rescan();
+    s.full_rescan(ScanTrigger::Refresh, now);
     let generation = s.scan_generation;
     s.handle_work(
-        walk(generation, s.walked.clone(), fixed_outcome(vec![])),
+        walk(
+            generation,
+            s.walked.clone(),
+            fixed_outcome(vec![]),
+            Duration::ZERO,
+        ),
         Instant::now(),
     );
     assert_eq!(afters(&s, &root.join("e.ts")), None);
@@ -356,15 +368,17 @@ fn a_panicking_scan_keeps_the_documents_previous_state() {
 fn a_stale_walk_is_discarded() {
     let (_t, root) = workspace();
     let (mut s, _rx) = server(&root, json!({}), Arc::new(NativeFs));
+    let now = Instant::now();
     s.scan_generation = 1;
     s.scanning = true;
-    s.full_rescan();
+    s.full_rescan(ScanTrigger::Refresh, now);
     let ghost = root.join("ghost.ts");
     s.handle_work(
         walk(
             1,
             s.walked.clone(),
             fixed_outcome(vec![todo_file(ghost.clone(), "old")]),
+            Duration::ZERO,
         ),
         Instant::now(),
     );
@@ -376,6 +390,7 @@ fn a_stale_walk_is_discarded() {
             2,
             s.walked.clone(),
             fixed_outcome(vec![todo_file(ghost.clone(), "new")]),
+            Duration::ZERO,
         ),
         Instant::now(),
     );
@@ -387,20 +402,31 @@ fn a_stale_walk_is_discarded() {
 fn a_successful_walk_clears_a_walk_error() {
     let (_t, root) = workspace();
     let (mut s, _rx) = server(&root, json!({}), Arc::new(NativeFs));
-    s.full_rescan();
+    let now = Instant::now();
+    s.full_rescan(ScanTrigger::Refresh, now);
     let generation = s.scan_generation;
     s.handle_work(
-        walk(generation, s.walked.clone(), Err("walk failed".into())),
+        walk(
+            generation,
+            s.walked.clone(),
+            Err("walk failed".into()),
+            Duration::ZERO,
+        ),
         Instant::now(),
     );
     assert_eq!(
         s.last_status.as_ref().unwrap().error.as_deref(),
         Some("walk failed")
     );
-    s.full_rescan();
+    s.full_rescan(ScanTrigger::Refresh, now);
     let generation = s.scan_generation;
     s.handle_work(
-        walk(generation, s.walked.clone(), fixed_outcome(vec![])),
+        walk(
+            generation,
+            s.walked.clone(),
+            fixed_outcome(vec![]),
+            Duration::ZERO,
+        ),
         Instant::now(),
     );
     assert_eq!(s.last_status.as_ref().unwrap().error, None);
@@ -754,7 +780,7 @@ fn stop_scan_cancels_the_running_walk() {
     let (_t, root) = workspace();
     let (mut s, _rx) = server(&root, json!({}), Arc::new(NativeFs));
     let now = Instant::now();
-    s.full_rescan();
+    s.full_rescan(ScanTrigger::Refresh, now);
     let flag = s.cancel.clone();
     assert!(!flag.load(Ordering::Relaxed));
     s.handle_notification(notification(method::STOP_SCAN, json!({})), now);
@@ -774,6 +800,7 @@ fn stop_scan_cancels_the_running_walk() {
                 seen: vec![],
                 cancelled: true,
             }),
+            Duration::ZERO,
         ),
         now,
     );
@@ -2132,4 +2159,297 @@ fn severity_and_syntax_warnings_are_both_reported() {
     ] {
         assert!(warnings.iter().any(|w| w == expected), "{warnings:?}");
     }
+}
+
+#[test]
+fn each_trigger_is_recorded() {
+    let (_t, root) = workspace();
+    let now = Instant::now();
+    let trigger = |settings: Value, act: &dyn Fn(&mut Server)| {
+        let (mut s, _rx) = server(&root, settings, Arc::new(NativeFs));
+        act(&mut s);
+        s.current_scan.as_ref().map(|c| c.trigger)
+    };
+    let notify = |method: &'static str, params: Value| {
+        trigger(json!({}), &move |s| {
+            s.handle_notification(notification(method, params.clone()), now)
+        })
+    };
+
+    assert_eq!(
+        trigger(json!({}), &|s| s.start(now)),
+        Some(ScanTrigger::Startup)
+    );
+    assert_eq!(
+        notify(method::RESCAN, json!({})),
+        Some(ScanTrigger::Refresh)
+    );
+    assert_eq!(
+        notify(
+            method::CONFIGURE,
+            json!({ "regex": { "regex": "($TAGS)" } })
+        ),
+        Some(ScanTrigger::Configuration)
+    );
+    let added = json!([{ "uri": file_uri(&root.join("src")), "name": "src" }]);
+    assert_eq!(
+        notify(
+            method::DID_CHANGE_WORKSPACE_FOLDERS,
+            json!({ "event": { "added": added, "removed": [] } })
+        ),
+        Some(ScanTrigger::WorkspaceFolders)
+    );
+    assert_eq!(
+        trigger(json!({}), &|s| events(
+            s,
+            &[(&root.join(".gitignore"), p::FILE_CHANGED)]
+        )),
+        Some(ScanTrigger::IgnoreFile)
+    );
+    assert_eq!(
+        trigger(json!({}), &|s| {
+            s.git_heads.insert(root.clone(), "a".into());
+            let work = Work::Git {
+                folder: root.clone(),
+                head: Some("b".into()),
+            };
+            s.handle_work(work, now);
+        }),
+        Some(ScanTrigger::Git)
+    );
+    assert_eq!(
+        trigger(
+            json!({ "general": { "periodicRefreshInterval": 1 } }),
+            &|s| {
+                s.start(now);
+                s.tick(now + Duration::from_secs(60));
+            }
+        ),
+        Some(ScanTrigger::Periodic)
+    );
+    assert_eq!(
+        trigger(json!({}), &|s| s.handle_work(Work::Files(None), now)),
+        Some(ScanTrigger::WatcherFailure)
+    );
+    assert_eq!(
+        trigger(json!({}), &|s| s.recover(now)),
+        Some(ScanTrigger::Recovery)
+    );
+}
+
+#[test]
+fn the_finished_record_counts_come_from_the_outcome() {
+    let (_t, root) = workspace();
+    let (mut s, _rx) = server(&root, json!({}), Arc::new(NativeFs));
+    let now = Instant::now();
+    s.full_rescan(ScanTrigger::Refresh, now);
+    let generation = s.scan_generation;
+    // The real walk has ended, so its counters are final. Force them and the
+    // outcome apart: the record follows the outcome.
+    let _ = next_walk(&s);
+    for _ in 0..5 {
+        s.progress.file_scanned(0);
+    }
+    let files = vec![
+        todo_file(root.join("src/a.ts"), "alpha"),
+        todo_file(root.join("b.ts"), "beta"),
+    ];
+    s.handle_work(
+        walk(
+            generation,
+            s.walked.clone(),
+            fixed_outcome(files),
+            Duration::from_millis(43),
+        ),
+        now + Duration::from_millis(250),
+    );
+    let last = s.last_scan.clone().unwrap();
+    assert_eq!(
+        (last.generation, last.trigger, last.outcome),
+        (
+            generation,
+            ScanTrigger::Refresh,
+            Some(ScanOutcome::Completed)
+        )
+    );
+    assert_eq!(
+        (
+            last.duration_ms,
+            last.files_scanned,
+            last.files_with_todos,
+            last.todos
+        ),
+        (250, 2, 2, 2)
+    );
+    assert_eq!((last.files_skipped, last.error_count), (0, 0));
+    assert_eq!(last.started_at.len(), 20);
+    assert!(s.current_scan.is_none());
+    assert_eq!((s.completed_scans, s.last_walk_ms), (1, Some(43)));
+}
+
+#[test]
+fn cancelled_and_failed_scans_are_recorded() {
+    let (_t, root) = workspace();
+    let (mut s, _rx) = server(&root, json!({}), Arc::new(NativeFs));
+    let now = Instant::now();
+    s.full_rescan(ScanTrigger::Refresh, now);
+    let _ = next_walk(&s);
+    let cancelled = WalkOutcome {
+        files: vec![],
+        seen: vec![],
+        cancelled: true,
+    };
+    s.handle_work(
+        walk(
+            s.scan_generation,
+            s.walked.clone(),
+            Ok(cancelled),
+            Duration::ZERO,
+        ),
+        now,
+    );
+    let last = s.last_scan.clone().unwrap();
+    assert_eq!(last.outcome, Some(ScanOutcome::Cancelled));
+    assert_eq!(s.completed_scans, 0);
+
+    s.full_rescan(ScanTrigger::Refresh, now);
+    let _ = next_walk(&s);
+    s.handle_work(
+        walk(
+            s.scan_generation,
+            s.walked.clone(),
+            Err("scan panicked".into()),
+            Duration::ZERO,
+        ),
+        now,
+    );
+    let last = s.last_scan.clone().unwrap();
+    assert_eq!(last.outcome, Some(ScanOutcome::Failed));
+    assert_eq!(
+        (last.files_scanned, last.files_with_todos, last.todos),
+        (2, 2, 2),
+        "from the counters: a failed walk has no outcome to count"
+    );
+    assert_eq!(s.completed_scans, 0);
+    let e = s.errors.entries().pop().unwrap();
+    assert_eq!(
+        (e.source, e.path, e.message.as_str()),
+        (ErrorSource::Scan, None, "scan panicked")
+    );
+}
+
+#[test]
+fn a_superseding_scan_records_superseded() {
+    let (_t, root) = workspace();
+    let (mut s, _rx) = server(&root, json!({}), Arc::new(NativeFs));
+    let now = Instant::now();
+    s.full_rescan(ScanTrigger::Refresh, now);
+    let old = s.scan_generation;
+    s.progress.issue(ErrorSource::Read, None, "denied".into());
+    s.full_rescan(ScanTrigger::Configuration, now + Duration::from_millis(30));
+    let last = s.last_scan.clone().unwrap();
+    assert_eq!(
+        (last.generation, last.outcome, last.duration_ms),
+        (old, Some(ScanOutcome::Superseded), 30)
+    );
+    assert_eq!(last.error_count, 1, "the old scan's counters");
+    assert_eq!(s.errors.entries().len(), 1, "and its issues");
+    assert_eq!(s.current_scan.as_ref().unwrap().generation, old + 1);
+    s.handle_work(
+        walk(old, s.walked.clone(), fixed_outcome(vec![]), Duration::ZERO),
+        now,
+    );
+    assert_eq!(
+        s.last_scan.as_ref().unwrap().outcome,
+        Some(ScanOutcome::Superseded),
+        "a stale walk is still dropped"
+    );
+    assert!(s.current_scan.is_some());
+    assert_eq!(s.completed_scans, 0);
+}
+
+#[test]
+fn walk_issues_reach_the_error_log() {
+    let (_t, root) = workspace();
+    let (mut s, _rx) = server(&root, json!({}), Arc::new(NativeFs));
+    let now = Instant::now();
+    s.full_rescan(ScanTrigger::Refresh, now);
+    let _ = next_walk(&s);
+    let locked = root.join("locked.ts");
+    s.progress
+        .issue(ErrorSource::Read, Some(&locked), "denied".into());
+    s.handle_work(
+        walk(
+            s.scan_generation,
+            s.walked.clone(),
+            fixed_outcome(vec![]),
+            Duration::ZERO,
+        ),
+        now,
+    );
+    let e = s.errors.entries().pop().unwrap();
+    assert_eq!(
+        (e.source, e.path, e.message.as_str()),
+        (
+            ErrorSource::Read,
+            Some(locked.to_string_lossy().into_owned()),
+            "denied"
+        )
+    );
+    assert_eq!(s.last_scan.as_ref().unwrap().error_count, 1);
+}
+
+#[test]
+fn configuration_and_watcher_errors_are_logged_once() {
+    let (_t, root) = workspace();
+    let (mut s, _rx) = server(&root, json!({}), Arc::new(NativeFs));
+    let now = Instant::now();
+    let bad = json!({ "regex": { "regex": "(unclosed" } });
+    let status_only =
+        json!({ "regex": { "regex": "(unclosed" }, "general": { "statusBar": "total" } });
+    for settings in [bad.clone(), bad, status_only] {
+        s.handle_notification(notification(method::CONFIGURE, settings), now);
+    }
+    let from = |s: &Server, source: ErrorSource| -> Vec<ErrorEntry> {
+        let entries = s.errors.entries();
+        entries.into_iter().filter(|e| e.source == source).collect()
+    };
+    let logged = from(&s, ErrorSource::Configuration);
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(logged[0].path, None);
+    assert!(logged[0].message.contains("(unclosed"), "{logged:?}");
+
+    s.handle_work(Work::Files(None), now);
+    assert_eq!(from(&s, ErrorSource::Watcher).len(), 1);
+
+    // With auto-refresh off the failure is still recorded, though no scan runs.
+    let off = json!({ "tree": { "autoRefresh": false } });
+    let (mut s, _rx) = server(&root, off, Arc::new(NativeFs));
+    s.handle_work(Work::Files(None), now);
+    assert_eq!(from(&s, ErrorSource::Watcher).len(), 1);
+
+    // A watcher that cannot start: its root does not exist.
+    let (mut s, _rx) = server(&root.join("gone"), json!({}), Arc::new(NativeFs));
+    s.update_watchers();
+    assert!(s.notify.is_none());
+    assert_eq!(from(&s, ErrorSource::Watcher).len(), 1);
+}
+
+#[test]
+fn without_walked_roots_no_scan_record_is_kept() {
+    let params: InitializeParams = serde_json::from_value(json!({
+        "workspaceFolders": [],
+        "initializationOptions": { "protocolVersion": 1, "settings": {} },
+    }))
+    .unwrap();
+    let (tx, _rx) = unbounded();
+    let mut s = Server::new(tx, Arc::new(NativeFs), Arc::new(|_| None), &params);
+    let now = Instant::now();
+    s.start(now);
+    assert!(s.current_scan.is_none(), "while the empty walk runs");
+    let w = next_walk(&s);
+    s.handle_work(w, now);
+    assert!(!s.scanning);
+    assert!(s.current_scan.is_none() && s.last_scan.is_none());
+    assert_eq!(s.completed_scans, 0);
 }
