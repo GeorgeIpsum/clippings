@@ -77,6 +77,7 @@ export const NEW_KEYS = [
   'regex.wholeWord',
   'regex.wholeWordByTag',
   'languages.customPatterns',
+  'general.problems',
 ] as const;
 
 /** todo-tree settings with no Clippings equivalent; `general.debug` maps to a log level. */
