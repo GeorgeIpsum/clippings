@@ -976,6 +976,24 @@ fn disk_and_buffer_agree_for_a_custom_language_id() {
     let uri = file_uri(&path);
     open_as(&mut s, &uri, "plaintext", text, Instant::now());
     assert_eq!(doc_afters(&s, &uri), vec!["infra"]);
+    let next = |s: &mut Server| {
+        let r = s.handle_request(Request::new(
+            RequestId::from(1),
+            method::NAVIGATE.to_string(),
+            json!({
+                "uri": uri,
+                "positions": [{ "line": 1, "character": 0 }],
+                "direction": "next",
+            }),
+        ));
+        r.response_result.unwrap()["ranges"].clone()
+    };
+    let by_path = next(&mut s);
+    // An id with a syntax of its own must not win over the path either:
+    // as python the `#` line would be the todo and the `//` line would not.
+    open_as(&mut s, &uri, "python", text, Instant::now());
+    assert_eq!(doc_afters(&s, &uri), vec!["infra"]);
+    assert_eq!(next(&mut s), by_path);
 }
 
 #[test]
