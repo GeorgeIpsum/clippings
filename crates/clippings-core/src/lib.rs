@@ -6,6 +6,7 @@ pub mod colours;
 pub mod comments;
 pub mod config;
 pub mod decorations;
+pub mod detect;
 pub mod documents;
 pub mod error;
 pub mod extract;
