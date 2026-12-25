@@ -1,10 +1,11 @@
 //! Scanning one file's contents into todos (spec section 5.5).
 
-use crate::comments::{strip_line_comment, CommentSyntax};
-use crate::extract::extract;
+use crate::comments::{is_markdown, strip_line_comment, CommentSyntax};
+use crate::detect::{accept_line, block_starts, Hit};
+use crate::extract::{extract, extract_at};
 use crate::fs::Fs;
 use crate::model::{ExtraLine, Todo};
-use crate::pattern::{Engine, Lossy, ScanPattern};
+use crate::pattern::{CommentDetector, Engine, Lossy, ScanPattern};
 use crate::position::LineIndex;
 use grep_matcher::{LineTerminator, Matcher};
 use grep_searcher::{BinaryDetection, MmapChoice, Searcher, SearcherBuilder, Sink, SinkMatch};
@@ -70,10 +71,108 @@ impl<'a> LazySyntax<'a> {
         }
     }
 
+    /// A lookup that was already made, with its result.
+    fn known(syntax: Option<&'a CommentSyntax>) -> Self {
+        Self {
+            path: "",
+            language_id: None,
+            resolved: Some(syntax),
+        }
+    }
+
     fn get(&mut self, p: &'a ScanPattern) -> Option<&'a CommentSyntax> {
         *self
             .resolved
             .get_or_insert_with(|| p.syntax.resolve(self.path, self.language_id))
+    }
+}
+
+/// A tag the comment path has already found: its byte range, and whether it
+/// sits in a block comment that an earlier line opened.
+#[derive(Clone, Copy)]
+struct FoundTag {
+    range: (usize, usize),
+    in_block: bool,
+}
+
+/// The todo for the match from `s` to `e` in `bytes`, which start at a line
+/// start; `li` indexes them and `first_line` is their 0-based line number.
+/// Without `tag`, extraction searches the match's line for the tag.
+fn todo_at(
+    p: &ScanPattern,
+    bytes: &[u8],
+    li: &LineIndex,
+    first_line: u32,
+    (s, e): (usize, usize),
+    tag: Option<FoundTag>,
+    syntax: Option<&CommentSyntax>,
+) -> Todo {
+    let shift = |mut pos: crate::position::Position| {
+        pos.line += first_line;
+        pos
+    };
+    let start_line = li.line_of(s);
+    let end_line = li.line_of(e - 1);
+    let (_, first_end) = li.line_range(start_line);
+    let win_end = floor_char_boundary(bytes, first_end.max(s).min(s + WINDOW_CAP));
+    // A tag that is already found stays in the window, however far behind
+    // the start it is. Its end is a character boundary.
+    let win_end = tag.map_or(win_end, |t| win_end.max(t.range.1));
+    let window = &bytes[s..win_end];
+    // Lossy conversion may change offsets; `lossy` maps them back.
+    let (text, lossy) = match std::str::from_utf8(window) {
+        Ok(t) => (t, None),
+        Err(_) => ("", Some(Lossy::new(window))),
+    };
+    let text = lossy.as_ref().map_or(text, |l| l.text.as_str());
+    let to_str = |i: usize| lossy.as_ref().map_or(i, |l| l.to_str(i));
+    let ex = match tag {
+        Some(t) => {
+            let range = (to_str(t.range.0 - s), to_str(t.range.1 - s));
+            extract_at(p, text, range, syntax, t.in_block)
+        }
+        None => extract(p, text, to_str(e.min(win_end) - s), syntax),
+    };
+
+    let (line_start, _) = li.line_range(start_line);
+    let before_start = ceil_char_boundary(bytes, s.saturating_sub(WINDOW_CAP).max(line_start));
+    let before = String::from_utf8_lossy(&bytes[before_start..s])
+        .trim()
+        .to_string();
+
+    let extra_lines = if end_line > start_line {
+        (start_line + 1..=end_line)
+            .filter_map(|l| {
+                let (a, b) = li.line_range(l);
+                let b = floor_char_boundary(bytes, b.min(a + WINDOW_CAP));
+                let text = strip_line_comment(&String::from_utf8_lossy(&bytes[a..b]), syntax);
+                (!text.is_empty() && text != ex.tag).then(|| ExtraLine {
+                    line: l as u32 + first_line,
+                    text,
+                })
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let to_byte = |i: usize| lossy.as_ref().map_or(i, |l| l.to_byte(i));
+    let tag_pos = ex.tag_range.map(|(a, b)| {
+        (
+            shift(li.position(s + to_byte(a))),
+            shift(li.position(s + to_byte(b))),
+        )
+    });
+    Todo {
+        start: shift(li.position(s)),
+        end: shift(li.position(e)),
+        text_end: shift(li.position(first_end.max(s))),
+        tag_start: tag_pos.map(|t| t.0),
+        tag_end: tag_pos.map(|t| t.1),
+        tag: ex.tag,
+        sub_tag: ex.sub_tag,
+        before,
+        after: ex.after,
+        extra_lines,
     }
 }
 
@@ -87,74 +186,156 @@ fn todos_from_lines<'a>(
     out: &mut Vec<Todo>,
 ) {
     let li = LineIndex::new(bytes);
-    let shift = |mut pos: crate::position::Position| {
-        pos.line += first_line;
-        pos
-    };
     let _ = p.matcher.find_iter(bytes, |m| {
         let (s, e) = (m.start(), m.end());
         if s == e || (!p.multi_line && bytes[s..e].contains(&b'\n')) {
             return true;
         }
-        let start_line = li.line_of(s);
-        let end_line = li.line_of(e - 1);
-        let (_, first_end) = li.line_range(start_line);
-        let win_end = floor_char_boundary(bytes, first_end.max(s).min(s + WINDOW_CAP));
-        let window = &bytes[s..win_end];
-        // Lossy conversion may change offsets; `lossy` maps them back.
-        let (text, lossy) = match std::str::from_utf8(window) {
-            Ok(t) => (t, None),
-            Err(_) => ("", Some(Lossy::new(window))),
-        };
-        let text = lossy.as_ref().map_or(text, |l| l.text.as_str());
-        let match_len = lossy
-            .as_ref()
-            .map_or(e.min(win_end) - s, |l| l.to_str(e.min(win_end) - s));
         let syntax = syntax.get(p);
-        let ex = extract(p, text, match_len, syntax);
-
-        let (line_start, _) = li.line_range(start_line);
-        let before_start = ceil_char_boundary(bytes, s.saturating_sub(WINDOW_CAP).max(line_start));
-        let before = String::from_utf8_lossy(&bytes[before_start..s])
-            .trim()
-            .to_string();
-
-        let extra_lines = if end_line > start_line {
-            (start_line + 1..=end_line)
-                .filter_map(|l| {
-                    let (a, b) = li.line_range(l);
-                    let b = floor_char_boundary(bytes, b.min(a + WINDOW_CAP));
-                    let text = strip_line_comment(&String::from_utf8_lossy(&bytes[a..b]), syntax);
-                    (!text.is_empty() && text != ex.tag).then(|| ExtraLine {
-                        line: l as u32 + first_line,
-                        text,
-                    })
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-        let to_byte = |i: usize| lossy.as_ref().map_or(i, |l| l.to_byte(i));
-        let tag_pos = ex.tag_range.map(|(a, b)| {
-            (
-                shift(li.position(s + to_byte(a))),
-                shift(li.position(s + to_byte(b))),
-            )
-        });
-        out.push(Todo {
-            start: shift(li.position(s)),
-            end: shift(li.position(e)),
-            text_end: shift(li.position(first_end.max(s))),
-            tag_start: tag_pos.map(|t| t.0),
-            tag_end: tag_pos.map(|t| t.1),
-            tag: ex.tag,
-            sub_tag: ex.sub_tag,
-            before,
-            after: ex.after,
-            extra_lines,
-        });
+        out.push(todo_at(p, bytes, &li, first_line, (s, e), None, syntax));
         true
     });
+}
+
+/// One line of text without its `\n` or `\r\n`.
+fn without_terminator(line: &[u8]) -> &[u8] {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    line.strip_suffix(b"\r").unwrap_or(line)
+}
+
+/// The comment path's judgement of candidate lines (detection spec 3.5): the
+/// comments on a line whose first token is a tag become todos.
+struct CommentJudge<'a> {
+    pattern: &'a ScanPattern,
+    detector: &'a CommentDetector,
+    syntax: &'a CommentSyntax,
+    markdown: bool,
+    /// Reused for every line.
+    hits: Vec<Hit>,
+    todos: Vec<Todo>,
+}
+
+impl<'a> CommentJudge<'a> {
+    fn new(
+        pattern: &'a ScanPattern,
+        detector: &'a CommentDetector,
+        syntax: &'a CommentSyntax,
+        markdown: bool,
+    ) -> Self {
+        Self {
+            pattern,
+            detector,
+            syntax,
+            markdown,
+            hits: Vec::new(),
+            todos: Vec::new(),
+        }
+    }
+
+    /// Judges one line, given with or without its terminator. `number` is
+    /// its 0-based line number; `in_block` says it starts inside a block comment.
+    fn line(&mut self, line: &[u8], number: u32, in_block: bool) {
+        let detector = self.detector;
+        self.hits.clear();
+        accept_line(
+            without_terminator(line),
+            in_block,
+            self.syntax,
+            self.markdown,
+            &|l, at| detector.tag_at(l, at),
+            &mut self.hits,
+        );
+        if self.hits.is_empty() {
+            return;
+        }
+        let li = LineIndex::new(line);
+        for hit in &self.hits {
+            let tag = FoundTag {
+                range: hit.tag,
+                in_block: hit.in_block,
+            };
+            self.todos.push(todo_at(
+                self.pattern,
+                line,
+                &li,
+                number,
+                (hit.start, hit.tag.1),
+                Some(tag),
+                Some(self.syntax),
+            ));
+        }
+    }
+}
+
+/// The lines of one searcher match, each with its 0-based line number and
+/// its byte offset in the searched text. A match is one line, except when a
+/// tag with a line break in it has made the pattern multi-line.
+fn match_lines<'m>(m: &'m SinkMatch<'_>) -> impl Iterator<Item = (&'m [u8], u32, usize)> {
+    let first = m.line_number().unwrap_or(1).saturating_sub(1) as u32;
+    let mut offset = m.absolute_byte_offset() as usize;
+    m.lines().zip(first..).map(move |(line, number)| {
+        let at = offset;
+        offset += line.len();
+        (line, number, at)
+    })
+}
+
+/// Collects the lines of in-memory text that hold a tag candidate, each once:
+/// its byte range, terminator included, and its 0-based line number.
+#[derive(Default)]
+struct CandidateSink {
+    lines: Vec<(std::ops::Range<usize>, u32)>,
+}
+
+impl Sink for CandidateSink {
+    type Error = io::Error;
+
+    fn matched(&mut self, _: &Searcher, m: &SinkMatch<'_>) -> Result<bool, io::Error> {
+        for (line, number, at) in match_lines(m) {
+            if self.lines.last().is_none_or(|(_, last)| *last < number) {
+                self.lines.push((at..at + line.len(), number));
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// Judges the candidate lines of a streamed file as they arrive. There is no
+/// whole-file block state: every line is taken to start outside a block.
+struct StreamSink<'a> {
+    judge: CommentJudge<'a>,
+    binary: bool,
+}
+
+impl Sink for StreamSink<'_> {
+    type Error = io::Error;
+
+    fn matched(&mut self, _: &Searcher, m: &SinkMatch<'_>) -> Result<bool, io::Error> {
+        for (line, number, _) in match_lines(m) {
+            self.judge.line(line, number, false);
+        }
+        Ok(true)
+    }
+
+    fn binary_data(&mut self, _: &Searcher, _: u64) -> Result<bool, io::Error> {
+        self.binary = true;
+        Ok(false)
+    }
+}
+
+/// The comment path for text held in memory.
+fn comment_scan_text(s: &mut Searcher, mut judge: CommentJudge<'_>, text: &[u8]) -> Vec<Todo> {
+    let mut sink = CandidateSink::default();
+    let _ = s.search_slice(&judge.detector.candidates, text, &mut sink);
+    if sink.lines.is_empty() {
+        return Vec::new();
+    }
+    let starts: Vec<usize> = sink.lines.iter().map(|(range, _)| range.start).collect();
+    let in_block = block_starts(text, judge.syntax, &starts);
+    for ((range, number), in_block) in sink.lines.into_iter().zip(in_block) {
+        judge.line(&text[range], number, in_block);
+    }
+    judge.todos
 }
 
 struct TodoSink<'a> {
@@ -209,14 +390,27 @@ fn scan_text_with(
     path: &str,
     language_id: Option<&str>,
 ) -> Vec<Todo> {
+    // Binary detection was done by `decode`; the searcher only sees text.
+    s.set_binary_detection(BinaryDetection::none());
+    // Under comment-aware detection the syntax picks the path, so it is
+    // resolved up front; the regex path resolves it on its first match.
+    let syntax = match &p.comments {
+        Some(detector) => match p.syntax.resolve(path, language_id) {
+            Some(syntax) => {
+                let markdown = is_markdown(path, language_id);
+                let judge = CommentJudge::new(p, detector, syntax, markdown);
+                return comment_scan_text(s, judge, text);
+            }
+            None => LazySyntax::known(None),
+        },
+        None => LazySyntax::new(path, language_id),
+    };
     let mut sink = TodoSink {
         pattern: p,
-        syntax: LazySyntax::new(path, language_id),
+        syntax,
         todos: Vec::new(),
         binary: false,
     };
-    // Binary detection was done by `decode`; the searcher only sees text.
-    s.set_binary_detection(BinaryDetection::none());
     let _ = s.search_slice(&p.matcher, text, &mut sink);
     sink.todos
 }
@@ -252,13 +446,31 @@ pub fn scan_file_with(
         return Ok(None);
     }
     let reader = fs.open(path)?;
+    s.set_binary_detection(BinaryDetection::quit(b'\x00'));
+    let syntax = match &p.comments {
+        Some(detector) => match p.syntax.resolve(&path_str, None) {
+            Some(syntax) => {
+                let markdown = is_markdown(&path_str, None);
+                let mut sink = StreamSink {
+                    judge: CommentJudge::new(p, detector, syntax, markdown),
+                    binary: false,
+                };
+                if let Err(e) = s.search_reader(&detector.candidates, reader, &mut sink) {
+                    tracing::debug!("skipping {path_str}: {e}");
+                    return Ok(None);
+                }
+                return Ok((!sink.binary).then_some(sink.judge.todos));
+            }
+            None => LazySyntax::known(None),
+        },
+        None => LazySyntax::new(&path_str, None),
+    };
     let mut sink = TodoSink {
         pattern: p,
-        syntax: LazySyntax::new(&path_str, None),
+        syntax,
         todos: Vec::new(),
         binary: false,
     };
-    s.set_binary_detection(BinaryDetection::quit(b'\x00'));
     if let Err(e) = s.search_reader(&p.matcher, reader, &mut sink) {
         tracing::debug!("skipping {path_str}: {e}");
         return Ok(None);
@@ -583,6 +795,398 @@ mod tests {
         })
         .unwrap();
         assert!(scan_file(&crate::fs::NativeFs, &multi, &path)
+            .unwrap()
+            .is_none());
+    }
+
+    fn aware() -> CoreConfig {
+        CoreConfig {
+            comment_aware: true,
+            ..Default::default()
+        }
+    }
+
+    fn afters(t: &[Todo]) -> Vec<&str> {
+        t.iter().map(|t| t.after.as_str()).collect()
+    }
+
+    #[test]
+    fn comment_path_equals_regex_path_for_plain_leader_lines() {
+        let sub = |c: CoreConfig| CoreConfig {
+            sub_tag_regex: r"^\s*\((.*?)\)".into(),
+            ..c
+        };
+        for (path, text) in [
+            ("a.ts", "// TODO one\n"),
+            ("a.ts", "let y = 1; // FIXME two\n"),
+            ("a.py", "# BUG three\n"),
+            ("a.c", "/* HACK four */\n"),
+            ("a.md", "<!-- TODO five -->\n"),
+            ("a.md", "- [ ] six\n"),
+            ("a.md", "  - [x] seven\n"),
+            ("a.el", "; XXX eight\n"),
+            ("a.ts", "// TODO(alice) nine\n"),
+            ("a.ts", "ééé // TODO utf\n"),
+            ("a.ts", "// TODO a\r\n// TODO b\r\n"),
+            ("a.ts", "x\n\n  // TODO last line no newline"),
+            // Decorated leaders start where the regex starts (Decision 9).
+            ("a.rs", "/// TODO doc\n"),
+            ("a.py", "## TODO hashes\n"),
+            ("a.el", ";;; TODO semis\n"),
+            ("a.ts", "  //// FIXME four slashes\n"),
+            // Two comments on one line give two todos in both modes (Decision 8).
+            ("a.c", "/* TODO a */ x /* FIXME b */\n"),
+            ("a.c", "/* TODO a */ foo(); // FIXME b\n"),
+        ] {
+            assert_eq!(
+                scan(sub(aware()), text, path),
+                scan(sub(CoreConfig::default()), text, path),
+                "{path}: {text}"
+            );
+            assert!(!scan(aware(), text, path).is_empty(), "{path}: {text}");
+        }
+    }
+
+    #[test]
+    fn comment_aware_drops_code_and_foreign_leaders() {
+        let text =
+            "TODO = 1;\n# TODO hash\ns = \"http://TODO\";\n// see TODO\n// TODO a # FIXME b\n";
+        assert_eq!(afters(&scan(aware(), text, "a.c")), ["a # FIXME b"]);
+        assert_eq!(scan(CoreConfig::default(), text, "a.c").len(), 5);
+    }
+
+    #[test]
+    fn two_comments_on_one_line_give_two_todos() {
+        let t = scan(aware(), "/* TODO a */ foo(); // FIXME b\n", "a.c");
+        assert_eq!((t[0].tag.as_str(), t[1].tag.as_str()), ("TODO", "FIXME"));
+        assert_eq!(
+            t[1].start,
+            Position {
+                line: 0,
+                character: 20
+            }
+        );
+        assert_eq!(t[1].after, "b");
+        assert_eq!(scan(aware(), "// TODO a # FIXME b\n", "a.php").len(), 1);
+    }
+
+    #[test]
+    fn a_decorated_leader_keeps_the_regex_start_and_before() {
+        let t = scan(aware(), "/// TODO doc\n", "a.rs");
+        assert_eq!(
+            t[0].start,
+            Position {
+                line: 0,
+                character: 1
+            }
+        );
+        assert_eq!((t[0].before.as_str(), t[0].after.as_str()), ("/", "doc"));
+        // The default regex does not match `//!` or `/**`; these start at the comment start.
+        let t = scan(aware(), "//! TODO inner\n/** FIXME open\n */\n", "a.rs");
+        assert_eq!(afters(&t), ["inner", "open"]);
+        assert_eq!((t[0].start.character, t[1].start.character), (0, 0));
+    }
+
+    #[test]
+    fn a_false_block_from_a_single_quoted_glob_keeps_real_comments() {
+        // The `/*` in the first glob opens a block that the `*/` on line 2 closes.
+        let text = "const a = '**/*.ts';\n// FIXME one\n/* TODO two */\n/** HACK three\n */\nconst b = '**/*.js';\n";
+        let t = scan(aware(), text, "eslint.config.js");
+        assert_eq!(afters(&t), ["one", "two", "three"]);
+        assert_eq!(
+            t.iter().map(|t| t.start.line).collect::<Vec<_>>(),
+            [1, 2, 3]
+        );
+        // The price of the bias: a code line that starts with a tag inside the false block counts.
+        let t = scan(
+            aware(),
+            "const a = '**/*.ts';\nTODO = 1;\n/* FIXME x */\n",
+            "a.js",
+        );
+        assert_eq!(t.len(), 2);
+    }
+
+    #[test]
+    fn comment_aware_finds_block_continuation_lines() {
+        let t = scan(
+            aware(),
+            "/**\n * TODO javadoc\n * FIXME closes here */\nint x;\n",
+            "A.java",
+        );
+        assert_eq!(afters(&t), ["javadoc", "closes here"]);
+        assert_eq!(
+            t[0].start,
+            Position {
+                line: 1,
+                character: 1
+            }
+        );
+        assert_eq!(
+            t[0].tag_start,
+            Some(Position {
+                line: 1,
+                character: 3
+            })
+        );
+        assert_eq!(
+            t[0].end,
+            Position {
+                line: 1,
+                character: 7
+            }
+        );
+        assert_eq!(
+            t[0].text_end,
+            Position {
+                line: 1,
+                character: 15
+            }
+        );
+        assert_eq!(t[0].before, "");
+        assert_eq!(
+            afters(&scan(aware(), "<!--\nTODO inner\n-->\n", "a.html")),
+            ["inner"]
+        );
+        assert!(scan(
+            CoreConfig::default(),
+            "/**\n * TODO javadoc\n */\n",
+            "A.java"
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn markdown_headings_stop_matching_and_list_items_stay() {
+        let text = "# BUG fixes\nTODO plain\n- [ ] task\n1. TODO numbered\n<!-- FIXME note -->\n";
+        assert_eq!(
+            afters(&scan(aware(), text, "docs/a.md")),
+            ["task", "numbered", "note"]
+        );
+    }
+
+    #[test]
+    fn mixed_files_use_the_merged_syntax() {
+        let text = "<!-- TODO markup -->\n<script>\n// FIXME script\n/* HACK block */\n</script>\n";
+        assert_eq!(
+            afters(&scan(aware(), text, "App.vue")),
+            ["markup", "script", "block"]
+        );
+    }
+
+    #[test]
+    fn unknown_languages_fall_back_to_the_regex() {
+        assert_eq!(
+            afters(&scan(aware(), "TODO plain\n", "notes.txt")),
+            ["plain"]
+        );
+        assert_eq!(
+            afters(&scan(aware(), "# TODO any leader\n", "x.unknown")),
+            ["any leader"]
+        );
+    }
+
+    #[test]
+    fn a_custom_regex_turns_comment_aware_off() {
+        let cfg = CoreConfig {
+            regex: r"($TAGS)".into(),
+            ..aware()
+        };
+        assert_eq!(scan(cfg, "x TODO y\n", "a.ts").len(), 1);
+    }
+
+    #[test]
+    fn comment_aware_implies_whole_word_unless_overridden() {
+        assert!(scan(aware(), "// TODOS\n", "a.ts").is_empty());
+        assert!(
+            scan(aware(), "TODOS\n", "notes.txt").is_empty(),
+            "the regex fallback uses the same alternation"
+        );
+        let mut cfg = aware();
+        cfg.whole_word_by_tag.insert("TODO".into(), false);
+        assert_eq!(afters(&scan(cfg, "// TODOS\n", "a.ts")), ["S"]);
+    }
+
+    #[test]
+    fn a_custom_pattern_decides_what_a_comment_is() {
+        let mut cfg = aware();
+        cfg.custom_patterns = vec![serde_json::from_value(serde_json::json!(
+            {"extensions": ["bicep"], "lineComments": ["//"], "blockComments": [["/*", "*/"]]}))
+        .unwrap()];
+        assert_eq!(
+            afters(&scan(
+                cfg,
+                "# TODO no\n// TODO yes\n/*\n TODO block\n*/\n",
+                "main.bicep"
+            )),
+            ["yes", "block"]
+        );
+    }
+
+    #[test]
+    fn a_language_id_picks_the_syntax_for_a_pathless_document() {
+        let p = build(&aware()).unwrap();
+        let t = scan_text(
+            &p,
+            b"# TODO py\n// TODO not python\n",
+            "untitled:Untitled-1",
+            Some("python"),
+        );
+        assert_eq!(afters(&t), ["py"]);
+    }
+
+    #[test]
+    fn an_unterminated_block_opener_does_not_swallow_the_file() {
+        assert_eq!(
+            afters(&scan(aware(), "/* open\nTODO = 1\n// TODO real\n", "a.ts")),
+            ["real"]
+        );
+        assert_eq!(
+            afters(&scan(
+                aware(),
+                "x = \"\"\"\nTODO = 1\n# TODO real\n",
+                "a.py"
+            )),
+            ["real"]
+        );
+    }
+
+    #[test]
+    fn crlf_comment_lines_keep_clean_afters() {
+        let t = scan(aware(), "/*\r\n * TODO a */\r\n// FIXME b\r\n", "a.ts");
+        assert_eq!(afters(&t), ["a", "b"]);
+        assert_eq!(
+            t[1].start,
+            Position {
+                line: 2,
+                character: 0
+            }
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_and_non_ascii_before_the_tag_keep_positions() {
+        let (on, off) = (
+            build(&aware()).unwrap(),
+            build(&CoreConfig::default()).unwrap(),
+        );
+        for text in [
+            &b"caf\xe9 // TODO latin1\n"[..],
+            b"// TODO caf\xe9\n",
+            "ééé /* TODO é */\n".as_bytes(),
+        ] {
+            let t = scan_text(&on, text, "a.c", None);
+            assert_eq!(t, scan_text(&off, text, "a.c", None));
+            assert_eq!(t.len(), 1);
+        }
+        // A block continuation line with invalid bytes must not panic.
+        let t = scan_text(
+            &on,
+            b"/*\n \xff\xfe TODO x\n * TODO y \xe9\n*/\n",
+            "a.c",
+            None,
+        );
+        assert_eq!(t.len(), 1);
+        assert_eq!(
+            t[0].tag_start,
+            Some(Position {
+                line: 2,
+                character: 3
+            })
+        );
+    }
+
+    #[test]
+    fn case_insensitive_comment_aware_uses_the_configured_spelling() {
+        let cfg = CoreConfig {
+            regex_case_sensitive: false,
+            ..aware()
+        };
+        let t = scan(cfg, "// todo lower\n", "a.ts");
+        assert_eq!((t[0].tag.as_str(), t[0].after.as_str()), ("TODO", "lower"));
+    }
+
+    #[test]
+    fn a_tag_far_behind_its_leader_keeps_its_todo() {
+        // The text window is capped 1,000 bytes after the start; the tag is past that.
+        let text = format!("//{}TODO far\n", " ".repeat(WINDOW_CAP + 50));
+        let t = scan(aware(), &text, "a.ts");
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].tag, "TODO");
+        assert_eq!(t[0].tag_end, Some(t[0].end));
+    }
+
+    #[test]
+    fn a_tag_with_a_line_break_does_not_disturb_the_comment_path() {
+        // Such a tag makes the pattern multi-line. It cannot be the first token
+        // of a comment on one line; the regex fallback still matches it.
+        let cfg = CoreConfig {
+            tags: vec!["TODO".into(), "A\nB".into()],
+            ..aware()
+        };
+        assert!(build(&cfg).unwrap().multi_line);
+        let text = "// TODO x\r\n// TODO y /* FIXME z */\n// A\nB\n// TODO w";
+        let t = scan(cfg.clone(), text, "a.ts");
+        assert_eq!(afters(&t), ["x", "y /* FIXME z */", "w"]);
+        assert_eq!(
+            t.iter().map(|t| t.start.line).collect::<Vec<_>>(),
+            [0, 1, 4]
+        );
+        // A file with no known syntax is matched as in regex mode.
+        let regex_mode = CoreConfig {
+            comment_aware: false,
+            whole_word: true,
+            ..cfg.clone()
+        };
+        assert_eq!(
+            scan(cfg, text, "notes.txt"),
+            scan(regex_mode, text, "notes.txt")
+        );
+    }
+
+    #[test]
+    fn a_file_without_a_candidate_yields_nothing() {
+        assert!(scan(aware(), "/* a */\nint x; // nothing here\n", "a.c").is_empty());
+        assert!(scan(aware(), "", "a.c").is_empty());
+    }
+
+    #[test]
+    fn streamed_files_judge_each_line_outside_a_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("big.ts");
+        let mut body = "/*\n * TODO in block\n*/\n// TODO first\n".to_string();
+        let filler = format!("{}\n", "a".repeat(1023));
+        while body.len() <= HEAP_LIMIT {
+            body.push_str(&filler);
+        }
+        body.push_str("TODO = 1\n// FIXME last\n");
+        std::fs::write(&path, &body).unwrap();
+        let p = build(&aware()).unwrap();
+        let t = scan_file(&crate::fs::NativeFs, &p, &path).unwrap().unwrap();
+        // The continuation line is not seen without whole-file block state, and
+        // the code line is still rejected.
+        assert_eq!(
+            t.iter()
+                .map(|t| (t.tag.as_str(), t.after.as_str()))
+                .collect::<Vec<_>>(),
+            [("TODO", "first"), ("FIXME", "last")]
+        );
+        assert_eq!(
+            t[0].start,
+            Position {
+                line: 3,
+                character: 0
+            }
+        );
+        assert_eq!(t[1].start.line as usize, body.lines().count() - 1);
+        // A streamed file with a NUL byte is binary on the comment path too.
+        use std::io::Write;
+        let mut file = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        file.write_all(b"\0\n// TODO after nul\n").unwrap();
+        drop(file);
+        assert!(scan_file(&crate::fs::NativeFs, &p, &path)
             .unwrap()
             .is_none());
     }

@@ -243,6 +243,8 @@ pub struct ScanPattern {
     pub syntax: Arc<SyntaxTable>,
     /// Warnings for the custom patterns the table had to skip.
     pub syntax_warnings: Vec<String>,
+    /// Comment-aware detection: present exactly when it is active.
+    pub comments: Option<CommentDetector>,
     /// The pattern with capture groups for `capture-groups:n,m` highlights,
     /// compiled on first use.
     captures: OnceLock<Option<CaptureRegex>>,
@@ -262,11 +264,80 @@ impl ScanPattern {
     }
 }
 
+/// What comment-aware detection searches with: a cheap search for lines that
+/// hold a tag at all, and a check for a tag at one offset of such a line.
+#[derive(Clone, Debug)]
+pub struct CommentDetector {
+    /// The bare tag alternation, no boundaries, with the case flag, in the
+    /// main matcher's mode: line mode, unless a tag has a line break in it.
+    pub candidates: RegexMatcher,
+    /// The whole-word alternation anchored at the start of its haystack.
+    at_start: regex::bytes::Regex,
+    /// The same behind one character, or one byte that is not a character:
+    /// the boundary in front of a tag needs to see what precedes it.
+    after_one: regex::bytes::Regex,
+}
+
+impl CommentDetector {
+    /// `multi_line` is the main matcher's mode: the searcher is built for it,
+    /// and refuses a matcher of the other mode.
+    fn new(
+        cfg: &CoreConfig,
+        tags: &[String],
+        multi_line: bool,
+    ) -> Result<CommentDetector, CoreError> {
+        let invalid = |e: &dyn std::fmt::Display| CoreError::InvalidRegex(format!("tags: {e}"));
+        let candidates = grep_builder(cfg, multi_line)
+            .build(&tag_alternation(tags, |_| false))
+            .map_err(|e| invalid(&e))?;
+        let ci = if cfg.regex_case_sensitive { "" } else { "(?i)" };
+        let whole = tag_alternation(tags, |t| cfg.whole_word_for(t));
+        let at_start =
+            regex::bytes::Regex::new(&format!(r"{ci}\A(?:{whole})")).map_err(|e| invalid(&e))?;
+        let after_one = regex::bytes::Regex::new(&format!(r"{ci}\A(?:(?s:.)|(?s-u:.))(?:{whole})"))
+            .map_err(|e| invalid(&e))?;
+        Ok(CommentDetector {
+            candidates,
+            at_start,
+            after_one,
+        })
+    }
+
+    /// The end of the tag that starts exactly at `at`, honouring whole-word on both sides.
+    pub fn tag_at(&self, line: &[u8], at: usize) -> Option<usize> {
+        if at >= line.len() {
+            return None;
+        }
+        let end = if at == 0 {
+            self.at_start.find(line)?.end()
+        } else {
+            // Start one character back, so that `\b` in front of the tag sees
+            // it, as the main regex does on the whole line. A slice that began
+            // at the tag would always have a boundary there.
+            let back = (1..=at.min(4))
+                .find(|&n| {
+                    std::str::from_utf8(&line[at - n..at]).is_ok_and(|c| c.chars().count() == 1)
+                })
+                .unwrap_or(1);
+            let m = self.after_one.find(&line[at - back..])?;
+            at - back + m.end()
+        };
+        // An empty tag list matches the empty string, which is no tag.
+        (end > at).then_some(end)
+    }
+}
+
+/// Whether `.` matches a line break: `regex.enableMultiLine`, which has no
+/// effect while comment-aware detection is active.
+fn dot_matches_new_line(cfg: &CoreConfig) -> bool {
+    cfg.enable_multi_line && !cfg.comment_aware_active()
+}
+
 fn grep_builder(cfg: &CoreConfig, multi_line: bool) -> RegexMatcherBuilder {
     let mut b = RegexMatcherBuilder::new();
     b.multi_line(true)
         .case_insensitive(!cfg.regex_case_sensitive)
-        .dot_matches_new_line(cfg.enable_multi_line)
+        .dot_matches_new_line(dot_matches_new_line(cfg))
         .crlf(true);
     if multi_line {
         b.line_terminator(None);
@@ -287,7 +358,7 @@ pub fn flag_prefix(cfg: &CoreConfig) -> String {
     if !cfg.regex_case_sensitive {
         f.push('i');
     }
-    if cfg.enable_multi_line {
+    if dot_matches_new_line(cfg) {
         f.push('s');
     }
     f.push(')');
@@ -298,7 +369,7 @@ pub fn build(cfg: &CoreConfig) -> Result<ScanPattern, CoreError> {
     let tags = cfg.effective_tags();
     let whole_word = |t: &str| cfg.whole_word_for(t);
     let source = expand_tags(&cfg.regex, &tags, whole_word);
-    let mut multi_line = cfg.regex.contains(r"\n") || cfg.enable_multi_line;
+    let mut multi_line = cfg.regex.contains(r"\n") || dot_matches_new_line(cfg);
 
     let (matcher, engine) = if uses_unsupported_feature(&source) {
         let re = fancy_bytes(&format!("{}{}", flag_prefix(cfg), source))
@@ -332,6 +403,10 @@ pub fn build(cfg: &CoreConfig) -> Result<ScanPattern, CoreError> {
         .map_err(|e| CoreError::InvalidRegex(format!("subTagRegex: {e}")))?;
 
     let (syntax, syntax_warnings) = SyntaxTable::new(cfg);
+    let comments = cfg
+        .comment_aware_active()
+        .then(|| CommentDetector::new(cfg, &tags, multi_line))
+        .transpose()?;
 
     Ok(ScanPattern {
         source,
@@ -345,6 +420,7 @@ pub fn build(cfg: &CoreConfig) -> Result<ScanPattern, CoreError> {
         flags: flag_prefix(cfg),
         syntax: Arc::new(syntax),
         syntax_warnings,
+        comments,
         captures: OnceLock::new(),
     })
 }
@@ -635,5 +711,83 @@ mod tests {
         let p = build(&cfg).unwrap();
         assert!(p.tag_re.as_ref().unwrap().is_match("todo"));
         assert!(p.sub_tag_re.as_ref().unwrap().is_match(" (ME) x"));
+    }
+
+    #[test]
+    fn the_detector_exists_only_while_comment_aware_is_active() {
+        assert!(build(&CoreConfig::default()).unwrap().comments.is_none());
+        assert!(build(&CoreConfig {
+            comment_aware: true,
+            ..Default::default()
+        })
+        .unwrap()
+        .comments
+        .is_some());
+        let custom = CoreConfig {
+            comment_aware: true,
+            regex: r"($TAGS)".into(),
+            ..Default::default()
+        };
+        assert!(build(&custom).unwrap().comments.is_none());
+        let multi = CoreConfig {
+            comment_aware: true,
+            enable_multi_line: true,
+            ..Default::default()
+        };
+        let p = build(&multi).unwrap();
+        assert!(!p.multi_line, "enableMultiLine has no effect while active");
+        assert_eq!(p.flags, "(?m)");
+        assert!(find_all(&p, "// TODO a\nb")
+            .iter()
+            .all(|m| !m.contains('\n')));
+    }
+
+    #[test]
+    fn tag_at_checks_the_leading_boundary() {
+        let mut cfg = CoreConfig {
+            comment_aware: true,
+            ..Default::default()
+        };
+        let d = build(&cfg).unwrap().comments.unwrap();
+        assert_eq!(d.tag_at(b"// TODO x", 3), Some(7));
+        assert_eq!(d.tag_at(b"TODO x", 0), Some(4));
+        assert_eq!(d.tag_at(b"// TODOS", 3), None);
+        assert_eq!(d.tag_at(b"REMTODO x", 3), None);
+        assert_eq!(d.tag_at(b"//TODO", 2), Some(6));
+        assert_eq!(
+            d.tag_at(b"x[ ]y", 1),
+            Some(4),
+            "a tag with no word characters has no boundary"
+        );
+        assert_eq!(d.tag_at(b"// x TODO", 3), None, "anchored at the offset");
+        assert_eq!(d.tag_at(b"// TODO", 7), None);
+        assert_eq!(d.tag_at(b"// TODO", 9), None, "an offset past the line");
+        // The character before the tag may be longer than a byte, or no character at all.
+        assert_eq!(d.tag_at("éTODO x".as_bytes(), 2), None);
+        assert_eq!(d.tag_at("→TODO x".as_bytes(), 3), Some(7));
+        assert_eq!(
+            d.tag_at(b"\xe9TODO x", 1),
+            Some(5),
+            "an invalid byte is not a word character"
+        );
+        cfg.whole_word_by_tag.insert("TODO".into(), false);
+        let d = build(&cfg).unwrap().comments.unwrap();
+        assert_eq!(d.tag_at(b"// TODOS", 3), Some(7));
+        assert_eq!(d.tag_at(b"REMTODO x", 3), Some(7));
+    }
+
+    #[test]
+    fn tag_at_falls_through_to_a_shorter_tag_like_the_main_regex() {
+        // `\bTODO\b` fails after a word character; `TO`, not whole-word, still matches there.
+        let mut cfg = CoreConfig {
+            comment_aware: true,
+            tags: vec!["TODO".into(), "TO".into()],
+            regex_case_sensitive: false,
+            ..Default::default()
+        };
+        cfg.whole_word_by_tag.insert("TO".into(), false);
+        let d = build(&cfg).unwrap().comments.unwrap();
+        assert_eq!(d.tag_at(b"xtodo", 1), Some(3));
+        assert_eq!(d.tag_at(b" todo", 1), Some(5));
     }
 }

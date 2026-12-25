@@ -57,11 +57,46 @@ pub fn extract(
             )
         }
     };
+    finish(p, window, tag, tag_range, right, syntax, false)
+}
+
+/// [`extract`] for a tag that is already found: `tag` is its byte range in
+/// `window`. `in_block` says the tag sits in a block comment opened on an
+/// earlier line, whose closer is stripped from the end of the line although
+/// no opener precedes the tag in the window.
+pub fn extract_at(
+    p: &ScanPattern,
+    window: &str,
+    tag: (usize, usize),
+    syntax: Option<&CommentSyntax>,
+    in_block: bool,
+) -> Extracted {
+    finish(
+        p,
+        window,
+        configured_spelling(p, &window[tag.0..tag.1]),
+        Some(tag),
+        &window[tag.1..],
+        syntax,
+        in_block,
+    )
+}
+
+/// The label text and sub-tag from `right`, the window's text after the tag.
+fn finish(
+    p: &ScanPattern,
+    window: &str,
+    tag: String,
+    tag_range: Option<(usize, usize)>,
+    right: &str,
+    syntax: Option<&CommentSyntax>,
+    in_block: bool,
+) -> Extracted {
     let mut right = right.trim().to_string();
     // A block comment opened before the tag closes at the end of the line.
     let opened_before = &window[..tag_range.map_or(0, |r| r.0)];
     for (open, close) in syntax.map_or(&[][..], |s| &s.block) {
-        if opened_before.contains(open.as_str()) {
+        if in_block || opened_before.contains(open.as_str()) {
             if let Some(stripped) = right.strip_suffix(close.as_str()) {
                 right = stripped.trim_end().to_string();
             }
@@ -156,5 +191,28 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(ex(cfg, "// TODOS list", "a.ts").tag, "TODOS");
+    }
+
+    #[test]
+    fn extract_at_strips_the_closer_of_a_block_opened_on_an_earlier_line() {
+        let p = build(&CoreConfig {
+            comment_aware: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let syntax = p.syntax.resolve("a.c", None);
+        assert_eq!(
+            extract_at(&p, "* TODO done */", (2, 6), syntax, true).after,
+            "done"
+        );
+        assert_eq!(
+            extract_at(&p, "* TODO done */", (2, 6), syntax, false).after,
+            "done */"
+        );
+        let e = extract_at(&p, "/* TODO done */", (3, 7), syntax, false);
+        assert_eq!(
+            (e.tag.as_str(), e.tag_range, e.after.as_str()),
+            ("TODO", Some((3, 7)), "done")
+        );
     }
 }
