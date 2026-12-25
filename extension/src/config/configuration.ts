@@ -77,3 +77,14 @@ export function effectiveView(tree: Pick<Tree, keyof EffectiveView>, state: View
     groupedBySubTag: state.groupedBySubTag ?? tree.groupedBySubTag,
   };
 }
+
+/**
+ * The view style after `view` in the cycle tree -> flat -> tags only -> tree.
+ * `flat && tagsOnly`, which only the settings can give, counts as tags only,
+ * because that is what the server renders (it tests `tagsOnly` first).
+ */
+export function nextViewStyle(view: Pick<EffectiveView, 'flat' | 'tagsOnly'>): { flat: boolean; tagsOnly: boolean } {
+  if (view.tagsOnly) return { flat: false, tagsOnly: false };
+  if (view.flat) return { flat: false, tagsOnly: true };
+  return { flat: true, tagsOnly: false };
+}

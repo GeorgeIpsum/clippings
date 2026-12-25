@@ -1,5 +1,5 @@
 import * as assert from 'node:assert/strict';
-import { buildConfiguration, effectiveView, trueKeys, viewStateOf } from '../../config/configuration';
+import { buildConfiguration, effectiveView, nextViewStyle, trueKeys, viewStateOf } from '../../config/configuration';
 import type { PersistedViewState } from '../../state/viewState';
 
 const empty: PersistedViewState = { currentFilter: '', filtered: false, includeGlobs: [], excludeGlobs: [] };
@@ -68,5 +68,27 @@ describe('configuration builder', () => {
     const tree = { flat: true, tagsOnly: false, expanded: false, groupedByTag: true, groupedBySubTag: false };
     const view = effectiveView(tree, { flat: false, expanded: true, filter: '', includeGlobs: [], excludeGlobs: [] });
     assert.deepEqual(view, { flat: false, tagsOnly: false, expanded: true, groupedByTag: true, groupedBySubTag: false });
+  });
+});
+
+describe('next view style', () => {
+  const tree = { flat: false, tagsOnly: false };
+  const flat = { flat: true, tagsOnly: false };
+  const tagsOnly = { flat: false, tagsOnly: true };
+
+  it('steps tree, flat, tags only, tree', () => {
+    assert.deepEqual(nextViewStyle(tree), flat);
+    assert.deepEqual(nextViewStyle(flat), tagsOnly);
+    assert.deepEqual(nextViewStyle(tagsOnly), tree);
+  });
+
+  it('treats flat with tags only, which only settings can give, as tags only', () => {
+    assert.deepEqual(nextViewStyle({ flat: true, tagsOnly: true }), tree);
+  });
+
+  it('returns to the start after three steps', () => {
+    for (const start of [tree, flat, tagsOnly]) {
+      assert.deepEqual(nextViewStyle(nextViewStyle(nextViewStyle(start))), start);
+    }
   });
 });
