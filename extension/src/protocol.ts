@@ -129,6 +129,31 @@ export interface RegexSettings {
   regexCaseSensitive: boolean;
   subTagRegex: string;
   enableMultiLine: boolean;
+  commentAware: boolean;
+  wholeWord: boolean;
+  wholeWordByTag: Record<string, boolean>;
+}
+
+/** One entry of `clippings.languages.customPatterns`. A missing list is empty. */
+export interface CustomPattern {
+  languageIds?: string[];
+  extensions?: string[];
+  filenames?: string[];
+  filenameGlobs?: string[];
+  lineComments?: string[];
+  /** Opener and closer pairs. */
+  blockComments?: [string, string][];
+}
+
+export interface Languages {
+  customPatterns: CustomPattern[];
+}
+
+/** What the editor associates with one language id. */
+export interface LanguageAssociation {
+  extensions: string[];
+  filenames: string[];
+  filenamePatterns: string[];
 }
 
 /**
@@ -162,12 +187,18 @@ export interface Settings {
   filtering: Filtering;
   tree: Tree;
   regex: RegexSettings;
+  languages: Languages;
   viewState: ViewState;
   /** Keys of `files.exclude` whose value is exactly `true`. */
   filesExclude: string[];
   /** Keys of `search.exclude` whose value is exactly `true`. */
   searchExclude: string[];
   explorerCompactFolders: boolean;
+  /**
+   * Editor associations for the language ids that
+   * `languages.customPatterns` names.
+   */
+  languageAssociations: Record<string, LanguageAssociation>;
 }
 
 export interface InitializationOptions {

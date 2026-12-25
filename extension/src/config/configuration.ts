@@ -52,10 +52,14 @@ export function buildConfiguration(src: ConfigurationSources): Settings {
     filtering: group<Filtering>(src.groups.filtering),
     tree: group<Tree>(src.groups.tree),
     regex: group<RegexSettings>(src.groups.regex),
+    // Placeholder until the `languages` group is read from the settings.
+    languages: { customPatterns: [] },
     viewState: viewStateOf(src.viewState),
     filesExclude: trueKeys(src.filesExclude),
     searchExclude: trueKeys(src.searchExclude),
     explorerCompactFolders: src.explorerCompactFolders === true,
+    // Placeholder until the associations are computed from the editor.
+    languageAssociations: {},
   };
 }
 

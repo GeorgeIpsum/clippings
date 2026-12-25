@@ -4,8 +4,8 @@
 //! equal todo-tree v0.0.224's. Unknown fields are ignored.
 
 use crate::config::{
-    CoreConfig, ScanMode, UseBuiltInExcludes, DEFAULT_BUILT_IN_EXCLUDES, DEFAULT_REGEX,
-    DEFAULT_TAGS,
+    CoreConfig, CustomPattern, LanguageAssociation, ScanMode, UseBuiltInExcludes,
+    DEFAULT_BUILT_IN_EXCLUDES, DEFAULT_REGEX, DEFAULT_TAGS,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -241,6 +241,9 @@ pub struct RegexSettings {
     pub regex_case_sensitive: bool,
     pub sub_tag_regex: String,
     pub enable_multi_line: bool,
+    pub comment_aware: bool,
+    pub whole_word: bool,
+    pub whole_word_by_tag: BTreeMap<String, bool>,
 }
 
 impl Default for RegexSettings {
@@ -250,8 +253,18 @@ impl Default for RegexSettings {
             regex_case_sensitive: true,
             sub_tag_regex: String::new(),
             enable_multi_line: false,
+            comment_aware: false,
+            whole_word: false,
+            whole_word_by_tag: BTreeMap::new(),
         }
     }
+}
+
+/// The `clippings.languages.*` settings.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct Languages {
+    pub custom_patterns: Vec<CustomPattern>,
 }
 
 /// View state the user set by clicking view buttons, kept in the client's
@@ -280,6 +293,7 @@ pub struct Settings {
     pub filtering: Filtering,
     pub tree: Tree,
     pub regex: RegexSettings,
+    pub languages: Languages,
     pub view_state: ViewState,
     /// Keys of `files.exclude` whose value is exactly `true`.
     pub files_exclude: Vec<String>,
@@ -287,6 +301,9 @@ pub struct Settings {
     pub search_exclude: Vec<String>,
     /// `explorer.compactFolders`.
     pub explorer_compact_folders: bool,
+    /// Editor associations for the language ids that
+    /// `languages.customPatterns` names. Computed by the client.
+    pub language_associations: BTreeMap<String, LanguageAssociation>,
 }
 
 /// The effective view options after applying the view state over the settings.
@@ -364,6 +381,11 @@ impl Settings {
             excluded_workspaces: self.filtering.excluded_workspaces.clone(),
             scan_mode: self.tree.scan_mode,
             respect_ignore_files: true,
+            comment_aware: self.regex.comment_aware,
+            whole_word: self.regex.whole_word,
+            whole_word_by_tag: self.regex.whole_word_by_tag.clone(),
+            custom_patterns: self.languages.custom_patterns.clone(),
+            language_associations: self.language_associations.clone(),
         }
     }
 
@@ -411,6 +433,8 @@ impl Settings {
         c.styles = old.general.tags != self.general.tags
             || old.general.tag_groups != self.general.tag_groups
             || old.regex != self.regex
+            || old.languages != self.languages
+            || old.language_associations != self.language_associations
             || old_core.include_globs != new_core.include_globs
             || old_core.exclude_globs != new_core.exclude_globs
             || old_core.temp_include_globs != new_core.temp_include_globs
@@ -553,5 +577,57 @@ mod tests {
         );
 
         assert!(!base.changes_from(&base).any());
+    }
+
+    #[test]
+    fn detection_settings_deserialize() {
+        let s: Settings = serde_json::from_str(
+            r#"{"regex":{"commentAware":true,"wholeWord":true,"wholeWordByTag":{"BUG":true,"TODO":false}},
+                "languages":{"customPatterns":[{"languageIds":["bicep"],"extensions":["bicep"],
+                  "lineComments":["//"],"blockComments":[["/*","*/"]]}]},
+                "languageAssociations":{"bicep":{"extensions":[".bicep"],"filenames":[],"filenamePatterns":[]}}}"#,
+        )
+        .unwrap();
+        let core = s.core();
+        assert!(core.comment_aware && core.whole_word);
+        assert_eq!(core.whole_word_by_tag.get("TODO"), Some(&false));
+        assert_eq!(
+            core.custom_patterns[0].block_comments,
+            vec![("/*".to_string(), "*/".to_string())]
+        );
+        assert!(core.custom_patterns[0].filenames.is_empty());
+        assert_eq!(
+            core.language_associations["bicep"].extensions,
+            vec![".bicep"]
+        );
+    }
+
+    #[test]
+    fn detection_settings_rescan_and_restyle() {
+        let base = Settings::default();
+        let edits: [fn(&mut Settings); 5] = [
+            |s| s.regex.comment_aware = true,
+            |s| s.regex.whole_word = true,
+            |s| {
+                s.regex.whole_word_by_tag.insert("BUG".into(), true);
+            },
+            |s| {
+                s.languages.custom_patterns.push(CustomPattern {
+                    extensions: vec!["x".into()],
+                    line_comments: vec!["#".into()],
+                    ..Default::default()
+                })
+            },
+            |s| {
+                s.language_associations
+                    .insert("x".into(), LanguageAssociation::default());
+            },
+        ];
+        for (i, edit) in edits.iter().enumerate() {
+            let mut s = base.clone();
+            edit(&mut s);
+            let c = s.changes_from(&base);
+            assert!(c.rescan && c.styles && c.view && c.status, "edit {i}");
+        }
     }
 }
