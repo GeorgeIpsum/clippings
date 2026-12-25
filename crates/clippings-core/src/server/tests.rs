@@ -4,7 +4,6 @@
 use super::*;
 use crate::fs::NativeFs;
 use crate::model::FileResult;
-use crate::uri::file_uri;
 use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::sync::Mutex;
@@ -1426,4 +1425,452 @@ fn current_file_mode_lists_every_open_document() {
             publish_of(&second, Some(1), &["two"]),
         ]
     );
+}
+
+/// Settings with the `workspace` scope and no highlight delay.
+fn problems_workspace() -> Value {
+    json!({ "general": { "problems": "workspace" }, "highlights": { "highlightDelay": 0 } })
+}
+
+/// Runs every coalescing timer.
+fn settle(s: &mut Server) {
+    s.tick(Instant::now() + Duration::from_secs(1));
+}
+
+/// Walks the workspace, applies the result and runs the timers.
+fn walked(s: &mut Server) {
+    s.full_rescan();
+    let w = next_walk(s);
+    s.handle_work(w, Instant::now());
+    settle(s);
+}
+
+fn close(s: &mut Server, uri: &str) {
+    s.handle_notification(
+        notification(method::DID_CLOSE, json!({ "textDocument": { "uri": uri } })),
+        Instant::now(),
+    );
+}
+
+/// A file with `n` TODOs followed by `muted` FIXMEs.
+fn many(path: PathBuf, n: usize, muted: usize) -> FileResult {
+    let text = "// TODO item\n".repeat(n) + &"// FIXME item\n".repeat(muted);
+    let pattern = pattern::build(&crate::config::CoreConfig::default()).unwrap();
+    FileResult {
+        todos: scan_text(&pattern, text.as_bytes(), &path.to_string_lossy()),
+        path,
+    }
+}
+
+/// The URI of a cell of the notebook at `path`.
+fn cell_uri(path: &Path, cell: &str) -> String {
+    let notebook = file_uri(path).replacen("file://", "vscode-notebook-cell:", 1);
+    format!("{notebook}#{cell}")
+}
+
+/// A walked workspace in `workspace` scope with the channel drained, and the
+/// URIs of `b.ts` and `src/a.ts`.
+fn walked_workspace(root: &Path, settings: Value) -> (Server, Receiver<Message>, String, String) {
+    let (mut s, rx) = server(root, settings, Arc::new(NativeFs));
+    walked(&mut s);
+    published(&rx);
+    let (b, a) = (
+        file_uri(&root.join("b.ts")),
+        file_uri(&root.join("src/a.ts")),
+    );
+    (s, rx, b, a)
+}
+
+#[test]
+fn a_walk_publishes_per_file_and_a_repeat_walk_publishes_nothing() {
+    let (_t, root) = workspace();
+    let (mut s, rx) = server(&root, problems_workspace(), Arc::new(NativeFs));
+    walked(&mut s);
+    let b = file_uri(&root.join("b.ts"));
+    let a = file_uri(&root.join("src/a.ts"));
+    assert_eq!(
+        published(&rx),
+        vec![
+            publish_of(&b, None, &["beta"]),
+            publish_of(&a, None, &["alpha"]),
+        ]
+    );
+    assert!(!s.problems[&b].from_document && !s.problems[&a].from_document);
+
+    walked(&mut s);
+    assert_eq!(published(&rx), vec![]);
+}
+
+#[test]
+fn open_files_scope_ignores_the_index() {
+    let (_t, root) = workspace();
+    let (mut s, rx) = server(&root, problems_open_files(), Arc::new(NativeFs));
+    walked(&mut s);
+    assert_eq!(published(&rx), vec![]);
+    assert!(s.problems.is_empty());
+}
+
+#[test]
+fn closing_a_document_clears_it_in_open_files_scope() {
+    let (_t, root) = workspace();
+    let (mut s, rx) = server(&root, problems_open_files(), Arc::new(NativeFs));
+    let now = Instant::now();
+    let b = file_uri(&root.join("b.ts"));
+    open(&mut s, &b, "// FIXME edited\n", now);
+    s.tick(now);
+    assert_eq!(published(&rx), vec![publish_of(&b, Some(1), &["edited"])]);
+    close(&mut s, &b);
+    settle(&mut s);
+    assert_eq!(published(&rx), vec![publish_of(&b, None, &[])]);
+    assert!(s.problems.is_empty());
+}
+
+#[test]
+fn closing_a_document_hands_over_to_the_disk_result_in_workspace_scope() {
+    let (_t, root) = workspace();
+    let (mut s, rx, b, _) = walked_workspace(&root, problems_workspace());
+    let now = Instant::now();
+    open(&mut s, &b, "// FIXME edited\n", now);
+    s.tick(now);
+    settle(&mut s);
+    assert_eq!(published(&rx), vec![publish_of(&b, Some(1), &["edited"])]);
+
+    close(&mut s, &b);
+    settle(&mut s);
+    assert_eq!(
+        published(&rx),
+        vec![publish_of(&b, None, &["beta"])],
+        "one replacing message"
+    );
+    assert!(!s.problems[&b].from_document);
+}
+
+#[test]
+fn opening_a_file_already_listed_from_disk_keeps_one_entry() {
+    let (_t, root) = workspace();
+    let (mut s, rx, b, _) = walked_workspace(&root, problems_workspace());
+    let now = Instant::now();
+    open(&mut s, &b, "// FIXME beta\n", now);
+    s.tick(now);
+    settle(&mut s);
+    assert_eq!(published(&rx), vec![]);
+    assert!(s.problems[&b].from_document);
+    assert_eq!(s.problems.len(), 2);
+
+    // Closing it unchanged hands it back without a message.
+    close(&mut s, &b);
+    settle(&mut s);
+    assert_eq!(published(&rx), vec![]);
+    assert!(!s.problems[&b].from_document);
+}
+
+#[test]
+fn an_unsaved_buffer_without_todos_keeps_the_disk_result_out() {
+    let (_t, root) = workspace();
+    let (mut s, rx, b, _) = walked_workspace(&root, problems_workspace());
+    let now = Instant::now();
+    open(&mut s, &b, "let x;\n", now);
+    s.tick(now);
+    settle(&mut s);
+    assert_eq!(published(&rx), vec![publish_of(&b, Some(1), &[])]);
+    assert!(!s.problems.contains_key(&b));
+}
+
+#[test]
+fn two_documents_on_one_path_keep_the_disk_result_out_until_both_close() {
+    let (_t, root) = workspace();
+    let nb = root.join("nb.ipynb");
+    write(&nb, "// TODO on disk\n");
+    let (mut s, rx, _, _) = walked_workspace(&root, problems_workspace());
+    let nb_uri = file_uri(&nb);
+    assert!(s.problems.contains_key(&nb_uri));
+    let (c1, c2) = (cell_uri(&nb, "c1"), cell_uri(&nb, "c2"));
+    let now = Instant::now();
+    open(&mut s, &c1, "# TODO in c1\n", now);
+    open(&mut s, &c2, "# TODO in c2\n", now);
+    s.tick(now);
+    settle(&mut s);
+    published(&rx);
+    assert!(!s.problems.contains_key(&nb_uri));
+
+    close(&mut s, &c1);
+    settle(&mut s);
+    assert_eq!(published(&rx), vec![publish_of(&c1, None, &[])]);
+    assert!(!s.problems.contains_key(&nb_uri));
+
+    close(&mut s, &c2);
+    settle(&mut s);
+    let mut got = published(&rx);
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            publish_of(&nb_uri, None, &["on disk"]),
+            publish_of(&c2, None, &[]),
+        ]
+    );
+}
+
+/// With auto-refresh off, opening a document does not touch the index, so the
+/// view is not rebuilt; the disk result must leave all the same.
+#[test]
+fn opening_a_notebook_without_auto_refresh_takes_its_disk_result_out() {
+    let (_t, root) = workspace();
+    let nb = root.join("nb.ipynb");
+    write(&nb, "// TODO on disk\n");
+    let mut settings = problems_workspace();
+    settings["tree"] = json!({ "autoRefresh": false });
+    let (mut s, rx, _, _) = walked_workspace(&root, settings);
+    let nb_uri = file_uri(&nb);
+    assert!(s.problems.contains_key(&nb_uri));
+    let c1 = cell_uri(&nb, "c1");
+    let now = Instant::now();
+    open(&mut s, &c1, "# TODO in c1\n", now);
+    s.tick(now);
+    assert!(s.problems_due.is_some());
+    assert_eq!(s.next_deadline(), s.problems_due, "the loop wakes for it");
+    settle(&mut s);
+    assert_eq!(
+        published(&rx),
+        vec![
+            publish_of(&c1, Some(1), &["in c1"]),
+            publish_of(&nb_uri, None, &[]),
+        ]
+    );
+}
+
+#[test]
+fn a_deleted_file_is_cleared() {
+    let (_t, root) = workspace();
+    let (mut s, rx, b, _) = walked_workspace(&root, problems_workspace());
+    let b_path = root.join("b.ts");
+    std::fs::remove_file(&b_path).unwrap();
+    events(&mut s, &[(&b_path, p::FILE_DELETED)]);
+    settle(&mut s);
+    assert_eq!(published(&rx), vec![publish_of(&b, None, &[])]);
+    assert_eq!(s.problems.len(), 1);
+}
+
+#[test]
+fn a_severity_change_republishes_unopened_files_without_a_rescan() {
+    let (_t, root) = workspace();
+    let (mut s, rx, b, _) = walked_workspace(&root, problems_workspace());
+    let generation = s.scan_generation;
+    let with_severity = |severity: &str| {
+        let mut settings = problems_workspace();
+        settings["highlights"]["customHighlight"] =
+            json!({ "FIXME": { "problemSeverity": severity } });
+        settings
+    };
+    configure(&mut s, with_severity("none"), Instant::now());
+    settle(&mut s);
+    assert_eq!(published(&rx), vec![publish_of(&b, None, &[])]);
+
+    configure(&mut s, with_severity("error"), Instant::now());
+    settle(&mut s);
+    let raw = published_raw(&rx);
+    assert_eq!(summary(&raw), vec![publish_of(&b, None, &["beta"])]);
+    assert_eq!(raw[0]["diagnostics"][0]["severity"], 1);
+    assert_eq!(s.scan_generation, generation);
+}
+
+#[test]
+fn switching_to_none_clears_everything_and_stops_the_timer() {
+    let (_t, root) = workspace();
+    let (mut s, rx, b, a) = walked_workspace(&root, problems_workspace());
+    let now = Instant::now();
+    let untitled = "untitled:Untitled-1";
+    open(&mut s, untitled, "// TODO loose\n", now);
+    s.tick(now);
+    settle(&mut s);
+    assert_eq!(
+        published(&rx),
+        vec![publish_of(untitled, Some(1), &["loose"])]
+    );
+
+    configure(
+        &mut s,
+        json!({ "highlights": { "highlightDelay": 0 } }),
+        Instant::now(),
+    );
+    settle(&mut s);
+    let mut got = published(&rx);
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            publish_of(&b, None, &[]),
+            publish_of(&a, None, &[]),
+            publish_of(untitled, None, &[]),
+        ]
+    );
+    assert!(s.problems.is_empty());
+    s.schedule_view(now, false);
+    assert_eq!(s.problems_due, None);
+}
+
+/// The warnings of every `clippings/status` in `messages`.
+fn status_warnings(messages: &[Message]) -> Vec<Vec<String>> {
+    messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::Notification(n) if n.method == method::STATUS => {
+                Some(serde_json::from_value(n.params["warnings"].clone()).unwrap())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// `(uri, number of diagnostics)` of every publish in `messages`.
+fn published_counts(messages: &[Message]) -> Vec<(String, usize)> {
+    messages
+        .iter()
+        .filter_map(|m| match m {
+            Message::Notification(n) if n.method == method::PUBLISH_DIAGNOSTICS => Some((
+                n.params["uri"].as_str().unwrap().to_string(),
+                n.params["diagnostics"].as_array().unwrap().len(),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+const CAP_WARNING: &str = "Problems panel: showing only the first 5000 todos in unopened files";
+
+#[test]
+fn the_cap_cuts_in_path_order_and_raises_the_warning() {
+    let (_t, root) = workspace();
+    let mut settings = problems_workspace();
+    settings["highlights"]["customHighlight"] = json!({ "FIXME": { "problemSeverity": "none" } });
+    let (mut s, rx) = server(&root, settings, Arc::new(NativeFs));
+    let now = Instant::now();
+    let path = |name: &str| root.join(name);
+    let uri = |name: &str| file_uri(&path(name));
+    // Were the muted FIXMEs counted, b.ts would not fit.
+    for (name, n, muted) in [
+        ("a.ts", 3000, 600),
+        ("b.ts", 1500, 0),
+        ("c.ts", 1000, 0),
+        ("d.ts", 10, 0),
+    ] {
+        s.index
+            .set_disk(path(name), many(path(name), n, muted).todos);
+    }
+    open(&mut s, &uri("open.ts"), &"// TODO open\n".repeat(10), now);
+    s.tick(now);
+    let first: Vec<Message> = rx.try_iter().collect();
+    assert_eq!(published_counts(&first), vec![(uri("open.ts"), 10)]);
+
+    s.schedule_view(now, false);
+    settle(&mut s);
+    let cut: Vec<Message> = rx.try_iter().collect();
+    assert_eq!(
+        published_counts(&cut),
+        vec![(uri("a.ts"), 3000), (uri("b.ts"), 1500)]
+    );
+    assert!(s.problems_capped);
+    let warnings = s.last_status.as_ref().unwrap().warnings.clone();
+    assert_eq!(warnings, vec![CAP_WARNING.to_string()]);
+
+    // A different amount over the cap: the same warning, so no new toast.
+    s.index.set_disk(path("c.ts"), vec![]);
+    s.index
+        .set_disk(path("b.ts"), many(path("b.ts"), 2000, 0).todos);
+    s.schedule_view(Instant::now(), false);
+    settle(&mut s);
+    let still: Vec<Message> = rx.try_iter().collect();
+    assert_eq!(published_counts(&still), vec![(uri("b.ts"), 2000)]);
+    assert!(s.problems_capped);
+    assert_eq!(s.last_status.as_ref().unwrap().warnings, warnings);
+    assert!(status_warnings(&still).iter().all(|w| *w == warnings));
+
+    // Exactly 5000 fit.
+    s.index.set_disk(path("d.ts"), vec![]);
+    s.schedule_view(Instant::now(), false);
+    settle(&mut s);
+    assert_eq!(published(&rx), vec![]);
+    assert!(!s.problems_capped);
+    assert!(s.last_status.as_ref().unwrap().warnings.is_empty());
+}
+
+/// Nothing is published when the first file alone passes the cap, so only
+/// the flag is left to say that the warning must go.
+#[test]
+fn switching_to_none_drops_the_cap_warning_when_nothing_was_published() {
+    let (_t, root) = workspace();
+    let (mut s, rx) = server(&root, problems_workspace(), Arc::new(NativeFs));
+    let big = root.join("a.ts");
+    s.index
+        .set_disk(big.clone(), many(big, WORKSPACE_CAP + 1, 0).todos);
+    s.schedule_view(Instant::now(), false);
+    settle(&mut s);
+    assert_eq!(published(&rx), vec![]);
+    assert!(s.problems_capped);
+
+    configure(
+        &mut s,
+        json!({ "highlights": { "highlightDelay": 0 } }),
+        Instant::now(),
+    );
+    settle(&mut s);
+    assert!(!s.problems_capped);
+    assert!(s.last_status.as_ref().unwrap().warnings.is_empty());
+}
+
+#[test]
+fn recover_holds_unopened_files_until_the_walk_lands() {
+    let (_t, root) = workspace();
+    let (mut s, rx, _, _) = walked_workspace(&root, problems_workspace());
+    let before = s.problems.clone();
+    assert_eq!(before.len(), 2);
+    s.recover(Instant::now());
+    assert!(s.problems_due.is_some() && s.problems_hold);
+    settle(&mut s);
+    assert_eq!(published(&rx), vec![], "the index is still empty");
+    assert_eq!(s.problems, before);
+
+    let w = next_walk(&s);
+    s.handle_work(w, Instant::now());
+    assert!(!s.problems_hold);
+    settle(&mut s);
+    assert_eq!(published(&rx), vec![]);
+    assert_eq!(s.problems, before);
+
+    let (mut off, _rx) = server(&root, json!({}), Arc::new(NativeFs));
+    off.recover(Instant::now());
+    assert_eq!(off.problems_due, None);
+}
+
+#[test]
+fn a_document_that_is_not_admitted_leaves_the_disk_entry() {
+    let (_t, root) = workspace();
+    let mut settings = problems_workspace();
+    settings["general"]["schemes"] = json!(["untitled"]);
+    let (mut s, rx, b, _) = walked_workspace(&root, settings);
+    let now = Instant::now();
+    open(&mut s, &b, "// FIXME edited\n", now);
+    s.tick(now);
+    settle(&mut s);
+    assert_eq!(published(&rx), vec![]);
+    assert!(!s.problems[&b].from_document);
+}
+
+#[test]
+fn a_panicking_problems_pass_keeps_the_recorded_state() {
+    let (_t, root) = workspace();
+    let (mut s, rx, b, _) = walked_workspace(&root, problems_workspace());
+    let before = s.problems.clone();
+    s.index.set_disk(root.join("b.ts"), vec![]);
+    PANIC_ON.with(|p| *p.borrow_mut() = Some("problems pass".into()));
+    s.schedule_view(Instant::now(), false);
+    settle(&mut s);
+    PANIC_ON.with(|p| *p.borrow_mut() = None);
+    assert_eq!(published(&rx), vec![]);
+    assert_eq!(s.problems, before);
+
+    s.schedule_view(Instant::now(), false);
+    settle(&mut s);
+    assert_eq!(published(&rx), vec![publish_of(&b, None, &[])]);
+    assert_eq!(s.problems.len(), 1);
 }

@@ -16,14 +16,14 @@ use crate::index::{BufferEntry, EffectiveContext, Index};
 use crate::labels::unexpected_placeholder;
 use crate::navigate::navigate;
 use crate::pattern::{self, ScanPattern};
-use crate::problems::{diagnostics, fingerprint, severity_warnings};
+use crate::problems::{cap_warning, diagnostics, fingerprint, severity_warnings, WORKSPACE_CAP};
 use crate::protocol::{self as p, method, FileEvent, InitializeParams, StatusParams};
 use crate::roots::{resolve_roots, walked_roots, Roots};
 use crate::scanner::{scan_file, scan_text};
 use crate::settings::{ProblemsScope, Settings, StatusBarMode};
 use crate::status::summarize;
 use crate::styles::{colour_warnings, Resolver};
-use crate::uri::{scheme, uri_to_path};
+use crate::uri::{file_uri, scheme, uri_to_path};
 use crate::view::delta::delta;
 use crate::view::export::{export_content, export_path};
 use crate::view::render::View;
@@ -69,6 +69,18 @@ struct Published {
     fingerprint: u64,
     /// Built from an open document, not from a file on disk.
     from_document: bool,
+}
+
+/// What a workspace pass decided, before anything is sent.
+struct ProblemsPass {
+    /// Every URI that keeps or gets diagnostics.
+    wanted: BTreeMap<String, Published>,
+    /// The lists of unopened files that differ from what the client holds,
+    /// in path order.
+    changed: Vec<(String, Vec<p::Diagnostic>)>,
+    capped: bool,
+    /// The first file the cap left out.
+    cut: Option<PathBuf>,
 }
 
 pub struct Server {
@@ -120,6 +132,12 @@ pub struct Server {
     last_status: Option<StatusParams>,
     /// The diagnostics the client holds, by the URI they were published for.
     problems: BTreeMap<String, Published>,
+    problems_due: Option<Instant>,
+    /// The cap is leaving unopened files out.
+    problems_capped: bool,
+    /// The index was dropped and its walk has not landed: unopened files
+    /// keep what is published for them.
+    problems_hold: bool,
     /// Why the last `clippings/configure` payload could not be read.
     config_warning: Option<String>,
     /// Problems in `languages.customPatterns`, from the current
@@ -234,6 +252,9 @@ impl Server {
             work_rx,
             last_status: None,
             problems: BTreeMap::new(),
+            problems_due: None,
+            problems_capped: false,
+            problems_hold: false,
             config_warning: None,
             syntax_warnings: Vec::new(),
             comment_aware_ignored: false,
@@ -405,6 +426,20 @@ impl Server {
         self.whole_tree |= whole_tree;
         let due = now + VIEW_DELAY;
         self.view_due = Some(self.view_due.map_or(due, |d| d.min(due)));
+        self.schedule_problems(now);
+    }
+
+    /// Arms the workspace pass, unless problems are off and there is nothing
+    /// left to clear.
+    fn schedule_problems(&mut self, now: Instant) {
+        if self.settings.general.problems == ProblemsScope::None
+            && self.problems.is_empty()
+            && !self.problems_capped
+        {
+            return;
+        }
+        let due = now + VIEW_DELAY;
+        self.problems_due = Some(self.problems_due.map_or(due, |d| d.min(due)));
     }
 
     fn buffer_admitted(&self, uri: &str, path: Option<&Path>) -> bool {
@@ -668,6 +703,9 @@ impl Server {
         let summary = summarize(&self.view, &self.settings, active_path.as_deref());
         let mut warnings = colour_warnings(&self.settings);
         warnings.extend(severity_warnings(&self.settings));
+        if self.problems_capped {
+            warnings.push(cap_warning());
+        }
         warnings.extend(self.config_warning.clone());
         warnings.extend(self.syntax_warnings.iter().cloned());
         let bad: Vec<String> = [
@@ -792,6 +830,107 @@ impl Server {
         );
     }
 
+    /// Decides what the client should hold for every URI (problems panel
+    /// spec section 3.1). Open documents keep what the document pass
+    /// published; unopened files come from the index, up to the cap.
+    fn problems_pass(&self) -> ProblemsPass {
+        #[cfg(test)]
+        tests::maybe_panic("problems pass");
+        let mut pass = ProblemsPass {
+            wanted: BTreeMap::new(),
+            changed: Vec::new(),
+            capped: false,
+            cut: None,
+        };
+        let scope = self.settings.general.problems;
+        if scope == ProblemsScope::None {
+            return pass;
+        }
+        // While the index refills after a recovery, unopened files keep
+        // what they have.
+        let hold = self.problems_hold && scope == ProblemsScope::Workspace;
+        for (uri, entry) in &self.problems {
+            let keep = if entry.from_document {
+                self.docs.get(uri).is_some_and(|d| d.admitted)
+            } else {
+                hold
+            };
+            if keep {
+                pass.wanted.insert(uri.clone(), *entry);
+            }
+        }
+        if hold {
+            pass.capped = self.problems_capped;
+        }
+        if hold || scope != ProblemsScope::Workspace {
+            return pass;
+        }
+        let uris = self.docs.uris();
+        let open_paths: HashSet<&Path> = uris
+            .iter()
+            .filter_map(|u| self.docs.get(u))
+            .filter(|d| d.admitted)
+            .filter_map(|d| d.path.as_deref())
+            .collect();
+        let mut count = 0;
+        for (path, todos) in self.index.disk_entries() {
+            if open_paths.contains(path) || !self.walked.iter().any(|r| path.starts_with(r)) {
+                continue;
+            }
+            let diags = diagnostics(todos, &self.settings);
+            if diags.is_empty() {
+                continue;
+            }
+            if count + diags.len() > WORKSPACE_CAP {
+                pass.capped = true;
+                pass.cut = Some(path.to_path_buf());
+                break;
+            }
+            count += diags.len();
+            let uri = file_uri(path);
+            let fingerprint = fingerprint(&diags);
+            if self.problems.get(&uri).map(|e| e.fingerprint) != Some(fingerprint) {
+                pass.changed.push((uri.clone(), diags));
+            }
+            pass.wanted.insert(
+                uri,
+                Published {
+                    fingerprint,
+                    from_document: false,
+                },
+            );
+        }
+        pass
+    }
+
+    /// The workspace pass: publishes what changed for unopened files and
+    /// clears every URI that should no longer have diagnostics.
+    fn sync_problems(&mut self) {
+        let Ok(pass) = catch_unwind(AssertUnwindSafe(|| self.problems_pass())) else {
+            tracing::error!("problems pass panicked; keeping the published diagnostics");
+            return;
+        };
+        for (uri, diags) in pass.changed {
+            self.publish(&uri, None, diags);
+        }
+        for uri in self.problems.keys() {
+            if !pass.wanted.contains_key(uri) {
+                self.publish(uri, None, Vec::new());
+            }
+        }
+        self.problems = pass.wanted;
+        if pass.capped != self.problems_capped {
+            self.problems_capped = pass.capped;
+            if let Some(path) = pass.cut {
+                tracing::info!(
+                    "Problems panel: over {WORKSPACE_CAP} todos in unopened files; left out from {}",
+                    path.display()
+                );
+            }
+            self.send_status();
+        }
+    }
+
     fn configure(&mut self, new: Settings, now: Instant) {
         let changes = new.changes_from(&self.settings);
         let old_walked = self.walked.clone();
@@ -823,6 +962,7 @@ impl Server {
             for uri in self.docs.uris() {
                 self.decorations_due.insert(uri, now);
             }
+            self.schedule_problems(now);
         }
         if changes.view {
             self.schedule_view(now, changes.view_mode);
@@ -863,6 +1003,9 @@ impl Server {
                 });
                 self.rescan_buffer(&uri, now, false);
                 self.decorations_due.insert(uri, now);
+                // The view is not rebuilt with auto-refresh off, but the
+                // file's disk result must leave the Problems panel.
+                self.schedule_problems(now);
             }
             method::DID_CHANGE => {
                 let Some(params) = Self::params::<p::DidChangeParams>(n.params) else {
@@ -1046,6 +1189,7 @@ impl Server {
                     }
                     Err(e) => self.walk_error = Some(e),
                 }
+                self.problems_hold = false;
                 self.schedule_view(now, false);
                 self.send_status();
             }
@@ -1079,6 +1223,7 @@ impl Server {
     pub fn next_deadline(&self) -> Option<Instant> {
         [
             self.view_due,
+            self.problems_due,
             self.events_due,
             self.git_due,
             self.periodic_due,
@@ -1138,6 +1283,10 @@ impl Server {
             self.view_due = None;
             self.rebuild_view();
         }
+        if self.problems_due.is_some_and(|d| d <= now) {
+            self.problems_due = None;
+            self.sync_problems();
+        }
     }
 
     /// After a panic in a handler: the index may be half-updated, so drop it
@@ -1153,6 +1302,7 @@ impl Server {
             }
         }
         self.full_rescan();
+        self.problems_hold = true;
         self.schedule_view(now, true);
     }
 }

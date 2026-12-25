@@ -130,6 +130,11 @@ impl Index {
         self.disk.get(path).map(Vec::as_slice)
     }
 
+    /// Every disk result, in path order.
+    pub fn disk_entries(&self) -> impl Iterator<Item = (&Path, &[Todo])> {
+        self.disk.iter().map(|(p, t)| (p.as_path(), t.as_slice()))
+    }
+
     pub fn set_buffer(&mut self, entry: BufferEntry) {
         self.buffers.insert(entry.uri.clone(), entry);
     }
@@ -425,6 +430,22 @@ mod tests {
         }];
         i.apply_walk(&roots, files, &[], true);
         assert!(i.disk(Path::new("/r/a.ts")).is_some());
+    }
+
+    #[test]
+    fn disk_entries_are_in_path_order() {
+        let mut i = Index::new();
+        i.set_disk("/r/b.ts".into(), vec![todo("b")]);
+        i.set_disk("/r/a/z.ts".into(), vec![todo("z")]);
+        i.set_buffer(buf("file:///r/c.ts", Some("/r/c.ts"), "buffer"));
+        let got: Vec<(&Path, &str)> = i
+            .disk_entries()
+            .map(|(p, t)| (p, t[0].after.as_str()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![(Path::new("/r/a/z.ts"), "z"), (Path::new("/r/b.ts"), "b")]
+        );
     }
 
     #[test]
