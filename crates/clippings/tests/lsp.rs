@@ -80,6 +80,109 @@ fn lsp_over_stdio_initializes_scans_and_shuts_down() {
 }
 
 #[test]
+fn lsp_publishes_diagnostics_with_the_standard_wire_shape() {
+    let t = tempfile::tempdir().unwrap();
+    let root = dunce::canonicalize(t.path()).unwrap();
+    std::fs::write(root.join("a.ts"), "// TODO over stdio\n").unwrap();
+    let uri = clippings_core::uri::file_uri(&root.join("a.ts"));
+    let mut child = bin()
+        .arg("lsp")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut send = |m: Message| m.write(&mut stdin).unwrap();
+    // Read on a thread, so a message that never comes fails the test at the
+    // deadline instead of blocking it.
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        while let Ok(Some(m)) = Message::read(&mut stdout) {
+            if tx.send(m).is_err() {
+                break;
+            }
+        }
+    });
+    let wait_for = |what: &str, wanted: &dyn Fn(&Message) -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let left = deadline.saturating_duration_since(Instant::now());
+            match rx.recv_timeout(left) {
+                Ok(m) if wanted(&m) => return m,
+                Ok(_) => {}
+                Err(e) => panic!("no {what}: {e}"),
+            }
+        }
+    };
+    let next_diagnostics = || {
+        let m = wait_for(
+            "diagnostics",
+            &|m| matches!(m, Message::Notification(n) if n.method == "textDocument/publishDiagnostics"),
+        );
+        match m {
+            Message::Notification(n) => n.params,
+            _ => unreachable!(),
+        }
+    };
+
+    send(
+        Request::new(
+            RequestId::from(1),
+            "initialize".into(),
+            json!({
+                "workspaceFolders": [{ "uri": clippings_core::uri::file_uri(&root), "name": "w" }],
+                "capabilities": {},
+                "initializationOptions": {
+                    "protocolVersion": clippings_core::PROTOCOL_VERSION,
+                    "settings": {
+                        "general": { "problems": "workspace" },
+                        "tree": { "showCurrentScanMode": false }
+                    }
+                }
+            }),
+        )
+        .into(),
+    );
+    send(Notification::new("initialized".into(), json!({})).into());
+
+    // The unopened file, from the scan. Comparing the whole value also shows
+    // that there is no `version` key.
+    assert_eq!(
+        next_diagnostics(),
+        json!({ "uri": uri, "diagnostics": [{
+            "range": { "start": { "line": 0, "character": 3 }, "end": { "line": 0, "character": 7 } },
+            "severity": 3, "code": "TODO", "source": "Clippings", "message": "over stdio" }] })
+    );
+
+    // The same file open, from its buffer.
+    send(
+        Notification::new(
+            "textDocument/didOpen".into(),
+            json!({ "textDocument": {
+                "uri": uri, "languageId": "typescript", "version": 7, "text": "// FIXME now open\n"
+            } }),
+        )
+        .into(),
+    );
+    let params = next_diagnostics();
+    assert_eq!(params["uri"], uri);
+    assert_eq!(params["version"], 7);
+    assert_eq!(params["diagnostics"][0]["code"], "FIXME");
+    assert_eq!(params["diagnostics"][0]["message"], "now open");
+
+    send(Request::new(RequestId::from(2), "shutdown".into(), Value::Null).into());
+    wait_for(
+        "shutdown response",
+        &|m| matches!(m, Message::Response(r) if r.id == RequestId::from(2)),
+    );
+    send(Notification::new("exit".into(), Value::Null).into());
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
+
+#[test]
 fn lsp_rejects_a_mismatched_protocol_version() {
     let mut child = bin()
         .arg("lsp")
