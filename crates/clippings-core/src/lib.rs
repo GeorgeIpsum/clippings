@@ -20,6 +20,7 @@ pub mod navigate;
 pub mod pattern;
 pub mod position;
 pub mod problems;
+pub mod progress;
 pub mod protocol;
 pub mod report;
 pub mod roots;

@@ -5,12 +5,14 @@ use crate::config::CoreConfig;
 use crate::fs::Fs;
 use crate::model::FileResult;
 use crate::pattern::ScanPattern;
+use crate::progress::ScanProgress;
 use crate::roots::deepest_root;
+use crate::scan_diagnostics::ErrorSource;
 use crate::scanner::{scan_file_with, searcher};
 use crate::CoreError;
 use ignore::{DirEntry, WalkBuilder, WalkState};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -43,12 +45,42 @@ impl EntryFilter {
     }
 }
 
+/// The path of a walk error and its text without that path.
+fn walk_issue(e: &ignore::Error) -> (Option<&Path>, String) {
+    let mut inner = e;
+    let path = loop {
+        match inner {
+            ignore::Error::WithPath { path, .. } => break Some(path.as_path()),
+            ignore::Error::WithLineNumber { err, .. } | ignore::Error::WithDepth { err, .. } => {
+                inner = err;
+            }
+            _ => break None,
+        }
+    };
+    let message = e
+        .io_error()
+        .map_or_else(|| e.to_string(), |e| e.to_string());
+    (path, message)
+}
+
 pub fn walk_and_scan(
     cfg: &CoreConfig,
     roots: &[PathBuf],
     pattern: &ScanPattern,
     fs: Arc<dyn Fs>,
     cancel: &AtomicBool,
+) -> Result<WalkOutcome, CoreError> {
+    walk_and_scan_observed(cfg, roots, pattern, fs, cancel, &ScanProgress::new())
+}
+
+/// [`walk_and_scan`], reporting to `progress` while it runs.
+pub fn walk_and_scan_observed(
+    cfg: &CoreConfig,
+    roots: &[PathBuf],
+    pattern: &ScanPattern,
+    fs: Arc<dyn Fs>,
+    cancel: &AtomicBool,
+    progress: &ScanProgress,
 ) -> Result<WalkOutcome, CoreError> {
     if roots.is_empty() {
         return Ok(WalkOutcome {
@@ -98,16 +130,23 @@ pub fn walk_and_scan(
                 Ok(e) => e,
                 Err(e) => {
                     tracing::debug!("walk: {e}");
+                    let (path, message) = walk_issue(&e);
+                    progress.issue(ErrorSource::Walk, path, message);
                     return WalkState::Continue;
                 }
             };
             if !entry.file_type().is_some_and(|t| t.is_file()) {
                 return WalkState::Continue;
             }
+            progress.start_file(entry.path());
             match scan_file_with(&mut searcher, fs.as_ref(), pattern, entry.path()) {
                 Ok(Some(todos)) => {
                     let path = entry.path().to_path_buf();
-                    seen.lock().unwrap().insert(path.clone());
+                    // A nested root reaches a file again: count it once.
+                    let first_visit = seen.lock().unwrap().insert(path.clone());
+                    if first_visit {
+                        progress.file_scanned(todos.len());
+                    }
                     if !todos.is_empty() {
                         results
                             .lock()
@@ -115,8 +154,12 @@ pub fn walk_and_scan(
                             .insert(path.clone(), FileResult { path, todos });
                     }
                 }
-                Ok(None) => {}
-                Err(e) => tracing::debug!("skipping {}: {e}", entry.path().display()),
+                Ok(None) => progress.file_skipped(),
+                Err(e) => {
+                    tracing::debug!("skipping {}: {e}", entry.path().display());
+                    progress.file_skipped();
+                    progress.issue(ErrorSource::Read, Some(entry.path()), e.to_string());
+                }
             }
             WalkState::Continue
         })
@@ -133,6 +176,8 @@ mod tests {
     use super::*;
     use crate::fs::NativeFs;
     use crate::pattern;
+    use crate::progress::{ProgressCounts, ScanIssue};
+    use std::io;
 
     #[test]
     fn nested_roots_yield_each_file_once() {
@@ -177,5 +222,123 @@ mod tests {
         .unwrap();
         assert!(out.cancelled);
         assert!(out.files.is_empty() && out.seen.is_empty());
+    }
+
+    fn observe(roots: &[PathBuf], fs: Arc<dyn Fs>, progress: &ScanProgress) -> WalkOutcome {
+        let cfg = CoreConfig::default();
+        let p = pattern::build(&cfg).unwrap();
+        walk_and_scan_observed(&cfg, roots, &p, fs, &AtomicBool::new(false), progress).unwrap()
+    }
+
+    #[test]
+    fn observed_counts_match_the_outcome() {
+        let t = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
+        std::fs::write(root.join("a.ts"), "// TODO a\n").unwrap();
+        std::fs::write(root.join("b.ts"), "// FIXME b\n// TODO c\n").unwrap();
+        std::fs::write(root.join("c.ts"), "no tags\n").unwrap();
+        std::fs::write(root.join("bin.dat"), b"\x00// TODO\n").unwrap();
+        let progress = ScanProgress::new();
+        let out = observe(&[root], Arc::new(NativeFs), &progress);
+        assert_eq!((out.seen.len(), out.files.len()), (3, 2));
+        assert_eq!(
+            progress.counts(),
+            ProgressCounts {
+                scanned: 3,
+                with_todos: 2,
+                todos: 3,
+                skipped: 1,
+                error_count: 0
+            }
+        );
+        assert!(progress.take_current().is_some());
+    }
+
+    /// The native file system, except that `locked.ts` cannot be read.
+    struct DeniedFs;
+
+    impl Fs for DeniedFs {
+        fn read(&self, path: &Path) -> io::Result<Vec<u8>> {
+            NativeFs.read(path)
+        }
+        fn len(&self, path: &Path) -> io::Result<u64> {
+            if path.ends_with("locked.ts") {
+                return Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"));
+            }
+            NativeFs.len(path)
+        }
+        fn open(&self, path: &Path) -> io::Result<Box<dyn io::Read + Send>> {
+            NativeFs.open(path)
+        }
+        fn exists(&self, path: &Path) -> bool {
+            NativeFs.exists(path)
+        }
+        fn is_dir(&self, path: &Path) -> bool {
+            NativeFs.is_dir(path)
+        }
+    }
+
+    #[test]
+    fn an_unreadable_file_is_an_issue() {
+        let t = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
+        std::fs::write(root.join("a.ts"), "// TODO a\n").unwrap();
+        std::fs::write(root.join("locked.ts"), "// TODO b\n").unwrap();
+        let progress = ScanProgress::new();
+        let out = observe(std::slice::from_ref(&root), Arc::new(DeniedFs), &progress);
+        assert_eq!(out.seen, vec![root.join("a.ts")]);
+        assert_eq!(
+            progress.take_issues(),
+            vec![ScanIssue {
+                source: ErrorSource::Read,
+                path: Some(root.join("locked.ts")),
+                message: "denied".into()
+            }]
+        );
+        let c = progress.counts();
+        assert_eq!((c.scanned, c.skipped, c.error_count), (1, 1, 1));
+    }
+
+    #[test]
+    fn nested_roots_count_each_file_once() {
+        let t = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
+        let inner = root.join("inner");
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(root.join("a.ts"), "// TODO outer\n").unwrap();
+        std::fs::write(inner.join("b.ts"), "// TODO inner\n").unwrap();
+        std::fs::write(inner.join("c.ts"), "no tags\n").unwrap();
+        let progress = ScanProgress::new();
+        let out = observe(&[root, inner], Arc::new(NativeFs), &progress);
+        let c = progress.counts();
+        assert_eq!(c.scanned, out.seen.len() as u64);
+        assert_eq!((c.scanned, c.with_todos, c.todos), (3, 2, 2));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_directory_is_a_walk_issue() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
+        let locked = root.join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let mode = |m| std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(m));
+        mode(0o000).unwrap();
+        let as_root = std::fs::read_dir(&locked).is_ok();
+        let progress = ScanProgress::new();
+        observe(&[root], Arc::new(NativeFs), &progress);
+        mode(0o755).unwrap();
+        if as_root {
+            return;
+        }
+        let issues = progress.take_issues();
+        assert_eq!(issues.len(), 1);
+        assert_eq!(issues[0].source, ErrorSource::Walk);
+        assert_eq!(issues[0].path.as_deref(), Some(locked.as_path()));
+        assert!(
+            !issues[0].message.contains(&*locked.to_string_lossy()),
+            "the path is not repeated in the message"
+        );
     }
 }
