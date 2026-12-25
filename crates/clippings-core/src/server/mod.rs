@@ -23,7 +23,7 @@ use crate::scanner::{scan_file, scan_text};
 use crate::settings::{ProblemsScope, Settings, StatusBarMode};
 use crate::status::summarize;
 use crate::styles::{colour_warnings, Resolver};
-use crate::uri::{file_uri, scheme, uri_to_path};
+use crate::uri::{file_uri, percent_decode, scheme, uri_to_path};
 use crate::view::delta::delta;
 use crate::view::export::{export_content, export_path};
 use crate::view::render::View;
@@ -75,9 +75,11 @@ struct Published {
 struct ProblemsPass {
     /// Every URI that keeps or gets diagnostics.
     wanted: BTreeMap<String, Published>,
-    /// The lists of unopened files that differ from what the client holds,
-    /// in path order.
+    /// The lists of unopened files to send: those that differ from what the
+    /// client holds, in path order, then those a clear would wipe.
     changed: Vec<(String, Vec<p::Diagnostic>)>,
+    /// Open documents whose list a clear would wipe.
+    resend: Vec<String>,
     capped: bool,
     /// The first file the cap left out.
     cut: Option<PathBuf>,
@@ -154,6 +156,12 @@ fn instance_id() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     format!("{:x}-{:x}", std::process::id(), nanos)
+}
+
+/// Equal for any two URIs that VS Code may file under one diagnostics entry:
+/// it ignores the case of a path on macOS and Windows.
+fn case_key(uri: &str) -> String {
+    percent_decode(uri).to_lowercase()
 }
 
 /// Runs a per-document computation, logging a panic and returning `None`
@@ -839,6 +847,7 @@ impl Server {
         let mut pass = ProblemsPass {
             wanted: BTreeMap::new(),
             changed: Vec::new(),
+            resend: Vec::new(),
             capped: false,
             cut: None,
         };
@@ -903,20 +912,78 @@ impl Server {
         pass
     }
 
-    /// The workspace pass: publishes what changed for unopened files and
-    /// clears every URI that should no longer have diagnostics.
-    fn sync_problems(&mut self) {
-        let Ok(pass) = catch_unwind(AssertUnwindSafe(|| self.problems_pass())) else {
+    /// Clearing a URI also drops the client's list for a wanted URI that
+    /// differs only in case, so that list is sent again although it did not
+    /// change. Where case matters this only repeats a message.
+    fn resend_wiped(&self, pass: &mut ProblemsPass) {
+        let cleared: HashSet<String> = self
+            .problems
+            .keys()
+            .filter(|u| !pass.wanted.contains_key(*u))
+            .map(|u| case_key(u))
+            .collect();
+        if cleared.is_empty() {
+            return;
+        }
+        let mut wiped: HashSet<String> = pass
+            .wanted
+            .keys()
+            .filter(|u| cleared.contains(&case_key(u)))
+            .cloned()
+            .collect();
+        for (uri, _) in &pass.changed {
+            wiped.remove(uri);
+        }
+        if wiped.is_empty() {
+            return;
+        }
+        // The index is not read while it refills after a recovery.
+        if !self.problems_hold {
+            for (path, todos) in self.index.disk_entries() {
+                let uri = file_uri(path);
+                let from_disk = pass.wanted.get(&uri).is_some_and(|e| !e.from_document);
+                if from_disk && wiped.remove(&uri) {
+                    pass.changed.push((uri, diagnostics(todos, &self.settings)));
+                }
+            }
+        }
+        // The rest is sent by the next document pass, or by the pass after
+        // the walk. The entry stays, with a fingerprint that cannot match,
+        // so that a list that became empty is still cleared.
+        for uri in wiped {
+            if let Some(entry) = pass.wanted.get_mut(&uri) {
+                entry.fingerprint = !entry.fingerprint;
+                if entry.from_document {
+                    pass.resend.push(uri);
+                }
+            }
+        }
+    }
+
+    /// The workspace pass: clears every URI that should no longer have
+    /// diagnostics, then publishes what changed for unopened files. The
+    /// clears go first because one may drop the list of a URI that differs
+    /// only in case.
+    fn sync_problems(&mut self, now: Instant) {
+        let computed = catch_unwind(AssertUnwindSafe(|| {
+            let mut pass = self.problems_pass();
+            self.resend_wiped(&mut pass);
+            pass
+        }));
+        let Ok(pass) = computed else {
             tracing::error!("problems pass panicked; keeping the published diagnostics");
             return;
         };
-        for (uri, diags) in pass.changed {
-            self.publish(&uri, None, diags);
-        }
         for uri in self.problems.keys() {
             if !pass.wanted.contains_key(uri) {
                 self.publish(uri, None, Vec::new());
             }
+        }
+        for (uri, diags) in pass.changed {
+            self.publish(&uri, None, diags);
+        }
+        for uri in pass.resend {
+            self.decorations_due.insert(uri, now);
         }
         self.problems = pass.wanted;
         if pass.capped != self.problems_capped {
@@ -1285,7 +1352,7 @@ impl Server {
         }
         if self.problems_due.is_some_and(|d| d <= now) {
             self.problems_due = None;
-            self.sync_problems();
+            self.sync_problems(now);
         }
     }
 

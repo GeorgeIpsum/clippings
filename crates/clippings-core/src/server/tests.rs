@@ -1874,3 +1874,154 @@ fn a_panicking_problems_pass_keeps_the_recorded_state() {
     assert_eq!(published(&rx), vec![publish_of(&b, None, &[])]);
     assert_eq!(s.problems.len(), 1);
 }
+
+/// VS Code keys its diagnostics by a URI whose path case is ignored on
+/// macOS and Windows, so clearing the old spelling also drops the new one's
+/// list: the new one has to be sent last.
+#[test]
+fn a_rename_that_only_changes_case_fills_the_new_uri_last() {
+    let (_t, root) = workspace();
+    let (mut s, rx, _, _) = walked_workspace(&root, problems_workspace());
+    let (lower, upper) = (root.join("case.ts"), root.join("Case.ts"));
+    let todos = todo_file(lower.clone(), "same").todos;
+    s.index.set_disk(lower.clone(), todos.clone());
+    s.schedule_view(Instant::now(), false);
+    settle(&mut s);
+    assert_eq!(
+        published(&rx),
+        vec![publish_of(&file_uri(&lower), None, &["same"])]
+    );
+
+    s.index.remove_disk(&lower);
+    s.index.set_disk(upper.clone(), todos);
+    s.schedule_view(Instant::now(), false);
+    settle(&mut s);
+    assert_eq!(
+        published(&rx),
+        vec![
+            publish_of(&file_uri(&lower), None, &[]),
+            publish_of(&file_uri(&upper), None, &["same"]),
+        ]
+    );
+}
+
+/// With auto-refresh off, closing a document does not rescan its path, so
+/// the disk entry under the other spelling is left unchanged.
+#[test]
+fn closing_a_document_spelled_in_another_case_resends_the_disk_list() {
+    let (_t, root) = workspace();
+    let mut settings = problems_workspace();
+    settings["tree"] = json!({ "autoRefresh": false });
+    let (mut s, rx, b, _) = walked_workspace(&root, settings);
+    let upper = file_uri(&root.join("B.ts"));
+    let now = Instant::now();
+    open(&mut s, &upper, "// FIXME edited\n", now);
+    s.tick(now);
+    settle(&mut s);
+    assert_eq!(
+        published(&rx),
+        vec![publish_of(&upper, Some(1), &["edited"])]
+    );
+
+    close(&mut s, &upper);
+    settle(&mut s);
+    assert_eq!(
+        published(&rx),
+        vec![
+            publish_of(&upper, None, &[]),
+            publish_of(&b, None, &["beta"]),
+        ]
+    );
+    s.schedule_view(Instant::now(), false);
+    settle(&mut s);
+    assert_eq!(published(&rx), vec![], "sent once");
+}
+
+#[test]
+fn a_disk_list_wiped_during_a_recovery_is_resent_when_the_walk_lands() {
+    let (_t, root) = workspace();
+    let mut settings = problems_workspace();
+    settings["tree"] = json!({ "autoRefresh": false });
+    let (mut s, rx, b, _) = walked_workspace(&root, settings);
+    let upper = file_uri(&root.join("B.ts"));
+    let now = Instant::now();
+    open(&mut s, &upper, "// FIXME edited\n", now);
+    s.tick(now);
+    s.recover(now);
+    // Recovery indexed the buffer; without it, closing rescans no file.
+    s.index.remove_buffer(&upper);
+    close(&mut s, &upper);
+    settle(&mut s);
+    assert_eq!(
+        published(&rx),
+        vec![
+            publish_of(&upper, Some(1), &["edited"]),
+            publish_of(&upper, None, &[]),
+        ]
+    );
+
+    let w = next_walk(&s);
+    s.handle_work(w, Instant::now());
+    settle(&mut s);
+    assert_eq!(published(&rx), vec![publish_of(&b, None, &["beta"])]);
+}
+
+#[test]
+fn clearing_a_uri_resends_the_open_document_spelled_in_another_case() {
+    let (_t, root) = workspace();
+    let (mut s, rx, b, _) = walked_workspace(&root, problems_workspace());
+    let upper = file_uri(&root.join("B.ts"));
+    let now = Instant::now();
+    open(&mut s, &upper, "// FIXME edited\n", now);
+    s.tick(now);
+    s.index.remove_disk(&root.join("b.ts"));
+    settle(&mut s);
+    assert!(s.decorations_due.contains_key(&upper));
+    settle(&mut s);
+    assert_eq!(
+        published(&rx),
+        vec![
+            publish_of(&upper, Some(1), &["edited"]),
+            publish_of(&b, None, &[]),
+            publish_of(&upper, Some(1), &["edited"]),
+        ]
+    );
+    assert!(s.problems[&upper].from_document);
+}
+
+/// The index keeps the results of a folder that left the workspace, so only
+/// the pass's check against the walked roots clears them.
+#[test]
+fn removing_a_workspace_folder_clears_its_unopened_files() {
+    let (_t, root) = workspace();
+    let (mut s, rx, b, a) = walked_workspace(&root, problems_workspace());
+    s.handle_notification(
+        notification(
+            method::DID_CHANGE_WORKSPACE_FOLDERS,
+            json!({ "event": { "added": [], "removed": [{ "uri": file_uri(&root), "name": "w" }] } }),
+        ),
+        Instant::now(),
+    );
+    settle(&mut s);
+    assert!(s.index.disk(&root.join("b.ts")).is_some());
+    assert_eq!(
+        published(&rx),
+        vec![publish_of(&b, None, &[]), publish_of(&a, None, &[])]
+    );
+    assert!(s.problems.is_empty());
+}
+
+#[test]
+fn leaving_the_workspace_scope_during_a_recovery_clears_unopened_files() {
+    let (_t, root) = workspace();
+    let (mut s, rx, b, a) = walked_workspace(&root, problems_workspace());
+    s.recover(Instant::now());
+    configure(&mut s, problems_open_files(), Instant::now());
+    settle(&mut s);
+    assert!(s.problems_hold, "the walk has not landed");
+    assert_eq!(
+        published(&rx),
+        vec![publish_of(&b, None, &[]), publish_of(&a, None, &[])]
+    );
+    assert!(s.problems.is_empty());
+}
