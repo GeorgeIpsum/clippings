@@ -25,10 +25,12 @@ describe('comment-aware detection', () => {
       await setSetting('regex.commentAware', true, vscode.ConfigurationTarget.Workspace);
       await treeBecomes(api, DEFAULT_TREE);
     } finally {
-      await setSetting('regex.commentAware', undefined, vscode.ConfigurationTarget.Workspace);
+      // The file goes first and a rescan follows, so that a failure above
+      // leaves no stale node for the suites that run after this one.
       rmSync(path, { force: true });
+      await setSetting('regex.commentAware', undefined, vscode.ConfigurationTarget.Workspace);
+      await vscode.commands.executeCommand('clippings.refresh');
     }
-    await vscode.commands.executeCommand('clippings.refresh');
     await treeBecomes(api, DEFAULT_TREE);
   });
 });
