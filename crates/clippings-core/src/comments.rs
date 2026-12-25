@@ -150,6 +150,11 @@ fn earlier(a: Option<usize>, b: Option<usize>) -> Option<usize> {
     }
 }
 
+/// A configured extension without its one optional leading dot.
+fn bare_extension(ext: &str) -> &str {
+    ext.strip_prefix('.').unwrap_or(ext)
+}
+
 /// Extensions mapped to entry indexes. An extension matches a file name that
 /// ends with `.` plus the extension, so `d.ts` matches `a.d.ts`.
 #[derive(Debug, Default)]
@@ -162,7 +167,7 @@ struct Extensions {
 
 impl Extensions {
     fn add(&mut self, ext: &str, entry: usize) {
-        let ext = ext.strip_prefix('.').unwrap_or(ext).to_ascii_lowercase();
+        let ext = bare_extension(ext).to_ascii_lowercase();
         if ext.is_empty() {
             return;
         }
@@ -265,11 +270,14 @@ impl SyntaxTable {
         for (i, e) in cfg.custom_patterns.iter().enumerate() {
             let at = format!("languages.customPatterns[{i}]");
             let seen = warnings.len();
-            if e.language_ids.is_empty()
-                && e.extensions.is_empty()
-                && e.filenames.is_empty()
-                && e.filename_globs.is_empty()
-            {
+            // A blank matcher can match no file, so it counts as absent.
+            let usable = e.language_ids.iter().any(|id| !id.is_empty())
+                || e.extensions
+                    .iter()
+                    .any(|ext| !bare_extension(ext).is_empty())
+                || e.filenames.iter().any(|name| !name.is_empty())
+                || e.filename_globs.iter().any(|glob| !glob.is_empty());
+            if !usable {
                 warnings.push(format!(
                     "{at}: no languageIds, extensions, filenames or filenameGlobs"
                 ));
@@ -289,6 +297,9 @@ impl SyntaxTable {
             }
             let mut entry_globs = Vec::new();
             for (j, g) in e.filename_globs.iter().enumerate() {
+                if g.is_empty() {
+                    continue;
+                }
                 match GlobBuilder::new(g).case_insensitive(true).build() {
                     Ok(glob) => entry_globs.push(glob),
                     Err(err) => warnings.push(format!("{at}.filenameGlobs[{j}]: {err}")),
@@ -302,7 +313,7 @@ impl SyntaxTable {
                 line: e.line_comments.clone(),
                 block: e.block_comments.clone(),
             });
-            for name in &e.filenames {
+            for name in e.filenames.iter().filter(|name| !name.is_empty()) {
                 t.filenames
                     .entry(name.to_ascii_lowercase())
                     .or_insert(entry);
@@ -311,7 +322,7 @@ impl SyntaxTable {
             for ext in &e.extensions {
                 t.extensions.add(ext, entry);
             }
-            for id in &e.language_ids {
+            for id in e.language_ids.iter().filter(|id| !id.is_empty()) {
                 t.language_ids.entry(id.clone()).or_insert(entry);
                 t.associate(cfg, id, entry);
             }
@@ -626,10 +637,12 @@ mod tests {
         assert_eq!(line(&t, "types/ad.ts"), ["late"]);
         assert_eq!(line(&t, "x/justfile"), ["#"]);
         assert_eq!(line(&t, "x/a.just"), ["#"]);
-        // A name longer than the lowercase buffer is looked up as it is spelled.
+        // A name longer than the lowercase buffer is lowercased on the heap.
         let long = "n".repeat(300);
         assert_eq!(line(&t, &format!("{long}.bicep")), ["//!"]);
         assert_eq!(line(&t, &format!("{long}.rs")), ["//"]);
+        assert_eq!(line(&t, &format!("{long}.BICEP")), ["//!"]);
+        assert_eq!(line(&t, &format!("{long}.RS")), ["//"]);
     }
 
     #[test]
@@ -746,5 +759,34 @@ mod tests {
         assert_eq!(line(&t, "x.good"), ["%%"]);
         assert!(t.resolve("x.b", None).is_none() && t.resolve("ok", None).is_none());
         assert!(SyntaxTable::new(&CoreConfig::default()).1.is_empty());
+    }
+
+    #[test]
+    fn an_entry_with_only_blank_matchers_has_no_matcher() {
+        let cfg = CoreConfig {
+            custom_patterns: vec![
+                entry(json!({"extensions": ["."], "lineComments": ["#"]})),
+                entry(json!({"extensions": [""], "lineComments": ["#"]})),
+                entry(json!({"filenames": [""], "lineComments": ["#"]})),
+                entry(json!({"filenameGlobs": [""], "lineComments": ["#"]})),
+                entry(json!({"languageIds": [""], "lineComments": ["#"]})),
+                // One usable matcher is enough; the blank ones are ignored.
+                entry(
+                    json!({"extensions": ["", "good"], "filenames": [""], "lineComments": ["%%"]}),
+                ),
+            ],
+            ..Default::default()
+        };
+        let (t, w) = SyntaxTable::new(&cfg);
+        let expected: Vec<String> = (0..5)
+            .map(|i| {
+                format!(
+                    "languages.customPatterns[{i}]: no languageIds, extensions, filenames or filenameGlobs"
+                )
+            })
+            .collect();
+        assert_eq!(w, expected);
+        assert_eq!(t.custom.len(), 1);
+        assert_eq!(line(&t, "x.good"), ["%%"]);
     }
 }

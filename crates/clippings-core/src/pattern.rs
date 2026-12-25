@@ -241,7 +241,7 @@ pub struct ScanPattern {
     pub flags: String,
     /// Comment syntax per file: the built-in table and the custom patterns.
     pub syntax: Arc<SyntaxTable>,
-    /// One warning per custom pattern the table had to skip.
+    /// Warnings for the custom patterns the table had to skip.
     pub syntax_warnings: Vec<String>,
     /// The pattern with capture groups for `capture-groups:n,m` highlights,
     /// compiled on first use.
