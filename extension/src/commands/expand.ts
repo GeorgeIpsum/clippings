@@ -1,10 +1,14 @@
-// Expand Tree and Collapse Tree (spec 7.5).
+// Expand Tree and Collapse Tree (spec 7.5), and Toggle Tree Expansion
+// (view-toggles spec, sections 2.2 and 4), which follows the `expanded` flag
+// and not the nodes opened by hand.
 
 import * as vscode from 'vscode';
+import { effectiveView, viewStateOf } from '../config/configuration';
 import { replacesTree, type ConfigurationSync } from '../config/sync';
 import type { ViewStateStore } from '../state/viewState';
 import type { Expansion } from '../tree/expansion';
 import type { TreeProvider } from '../tree/provider';
+import { serial } from './serial';
 
 export interface ExpandDeps {
   store: ViewStateStore;
@@ -27,5 +31,13 @@ export function registerExpandCommands(deps: ExpandDeps): vscode.Disposable[] {
   return [
     vscode.commands.registerCommand('clippings.expand', () => setExpanded(true)),
     vscode.commands.registerCommand('clippings.collapse', () => setExpanded(false)),
+    vscode.commands.registerCommand(
+      'clippings.toggleTreeExpansion',
+      // Reads storage, so it sees what the run before it wrote. Whether
+      // anything is collapsible is the manifest enablement's concern.
+      serial(() =>
+        setExpanded(!effectiveView(deps.sync.current.tree, viewStateOf(deps.store.snapshot())).expanded),
+      ),
+    ),
   ];
 }

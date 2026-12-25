@@ -113,6 +113,11 @@
           "group": "navigation@4"
         },
         {
+          "command": "clippings.cycleViewStyle",
+          "when": "view == clippings-view && clippings-show-cycle-view-style-button == true",
+          "group": "navigation@4"
+        },
+        {
           "command": "clippings.groupByTag",
           "when": "view == clippings-view && clippings-grouped-by-tag == false && clippings-show-group-by-tag-button == true",
           "group": "navigation@5"
@@ -155,6 +160,11 @@
         {
           "command": "clippings.collapse",
           "when": "view == clippings-view && clippings-expanded == true && clippings-show-expand-button == true",
+          "group": "navigation@9"
+        },
+        {
+          "command": "clippings.toggleTreeExpansion",
+          "when": "view == clippings-view && clippings-show-toggle-expansion-button == true",
           "group": "navigation@9"
         }
       ],
@@ -329,6 +339,12 @@
         "icon": "$(list-tree)"
       },
       {
+        "command": "clippings.cycleViewStyle",
+        "title": "Cycle View Style",
+        "category": "Clippings",
+        "icon": "$(list-selection)"
+      },
+      {
         "command": "clippings.refresh",
         "title": "Refresh",
         "category": "Clippings",
@@ -346,6 +362,13 @@
         "title": "Collapse Tree",
         "category": "Clippings",
         "icon": "$(collapse-all)",
+        "enablement": "clippings-collapsible"
+      },
+      {
+        "command": "clippings.toggleTreeExpansion",
+        "title": "Toggle Tree Expansion",
+        "category": "Clippings",
+        "icon": "$(fold)",
         "enablement": "clippings-collapsible"
       },
       {

@@ -6,10 +6,13 @@ interface Command {
   command: string;
   title: string;
   category: string;
+  icon?: string;
+  enablement?: string;
 }
 interface MenuItem {
   command: string;
   when?: string;
+  group?: string;
 }
 interface Setting {
   scope?: string;
@@ -101,13 +104,45 @@ describe('manifest', () => {
     });
   });
 
-  it('declares 37 commands in the Clippings category', () => {
+  it('declares 39 commands in the Clippings category', () => {
     const commands = manifest.contributes.commands;
-    assert.equal(commands.length, 37);
-    assert.equal(new Set(commands.map((c) => c.command)).size, 37);
+    assert.equal(commands.length, 39);
+    assert.equal(new Set(commands.map((c) => c.command)).size, 39);
     for (const c of commands) {
       assert.ok(c.command.startsWith('clippings.'), c.command);
       assert.equal(c.category, 'Clippings', c.command);
+    }
+  });
+
+  it('declares the cycle and toggle commands with one always-present title button each', () => {
+    const ids = ['clippings.cycleViewStyle', 'clippings.toggleTreeExpansion'];
+    assert.deepEqual(
+      manifest.contributes.commands.filter((c) => ids.includes(c.command)),
+      [
+        { command: 'clippings.cycleViewStyle', title: 'Cycle View Style', category: 'Clippings',
+          icon: '$(list-selection)' },
+        { command: 'clippings.toggleTreeExpansion', title: 'Toggle Tree Expansion', category: 'Clippings',
+          icon: '$(fold)', enablement: 'clippings-collapsible' },
+      ],
+    );
+    const menus = manifest.contributes.menus;
+    assert.deepEqual(
+      menus['view/title']?.filter((i) => ids.includes(i.command)),
+      [
+        { command: 'clippings.cycleViewStyle',
+          when: 'view == clippings-view && clippings-show-cycle-view-style-button == true',
+          group: 'navigation@4' },
+        { command: 'clippings.toggleTreeExpansion',
+          when: 'view == clippings-view && clippings-show-toggle-expansion-button == true',
+          group: 'navigation@9' },
+      ],
+    );
+    for (const menu of ['view/item/context', 'commandPalette']) {
+      assert.deepEqual(menus[menu]?.filter((i) => ids.includes(i.command)), [], menu);
+    }
+    const icons = manifest.contributes.commands.map((c) => c.icon);
+    for (const icon of ['$(list-selection)', '$(fold)']) {
+      assert.equal(icons.filter((i) => i === icon).length, 1, `${icon} is used once`);
     }
   });
 

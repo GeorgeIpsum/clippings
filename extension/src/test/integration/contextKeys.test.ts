@@ -49,6 +49,21 @@ describe('context keys', () => {
     await treeBecomes(api, DEFAULT_TREE);
   });
 
+  it('follow each step of the cycle and each toggle', async () => {
+    const cycle = () => vscode.commands.executeCommand('clippings.cycleViewStyle');
+    await cycle();
+    assert.deepEqual([key('flat'), key('tags-only'), key('collapsible')], [true, false, true]);
+    await cycle();
+    assert.deepEqual([key('flat'), key('tags-only'), key('collapsible')], [false, true, false]);
+    await cycle();
+    assert.deepEqual([key('flat'), key('tags-only'), key('collapsible')], [false, false, true]);
+    await vscode.commands.executeCommand('clippings.toggleTreeExpansion');
+    assert.equal(key('expanded'), true);
+    await vscode.commands.executeCommand('clippings.toggleTreeExpansion');
+    assert.equal(key('expanded'), false);
+    await treeBecomes(api, DEFAULT_TREE);
+  });
+
   it('follow the filters', async () => {
     // The text filter must keep `lib` visible: it only matches text in
     // `lib/notes.rs`, so the settled, filtered tree still has it. Context

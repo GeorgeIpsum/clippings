@@ -9,11 +9,14 @@ import {
   TAGS_ONLY_VIEW,
   TREE_GROUPED_BY_TAG,
 } from './fixture';
-import { getApi, treeBecomes, whenIdle } from './helpers';
+import { getApi, nextEvent, setSetting, treeBecomes, whenIdle } from './helpers';
 
 async function run(...commands: string[]): Promise<void> {
   for (const command of commands) await vscode.commands.executeCommand(command);
 }
+
+/** Starts one command and returns its promise, so a test can leave it unawaited. */
+const exec = (id: string) => vscode.commands.executeCommand(id);
 
 describe('view modes', () => {
   let api: ClippingsApi;
@@ -112,5 +115,86 @@ describe('view modes', () => {
     await treeBecomes(api, DEFAULT_TREE);
     assert.deepEqual(api.test.viewState(), { currentFilter: '', filtered: false, includeGlobs: [], excludeGlobs: [] });
     assert.ok(api.test.tree.epoch > epoch);
+  });
+});
+
+describe('cycle view style', function () {
+  this.timeout(60_000);
+  let api: ClippingsApi;
+  const style = () => {
+    const { flat, tagsOnly } = api.test.viewState();
+    return { flat, tagsOnly };
+  };
+  const reset = async () => {
+    await exec('clippings.resetCache');
+    await treeBecomes(api, DEFAULT_TREE);
+  };
+
+  before(async () => {
+    api = await getApi();
+    await whenIdle(api);
+    await reset();
+  });
+  afterEach(reset);
+  after(reset);
+
+  it('steps tree, flat, tags only and back to the tree', async () => {
+    await exec('clippings.cycleViewStyle');
+    await treeBecomes(api, FLAT_VIEW);
+    assert.deepEqual(style(), { flat: true, tagsOnly: false });
+    await exec('clippings.cycleViewStyle');
+    await treeBecomes(api, TAGS_ONLY_VIEW);
+    assert.deepEqual(style(), { flat: false, tagsOnly: true });
+    await exec('clippings.cycleViewStyle');
+    await treeBecomes(api, DEFAULT_TREE);
+    assert.deepEqual(style(), { flat: false, tagsOnly: false });
+  });
+
+  it('ends on the starting style after three presses nobody waited for', async () => {
+    await exec('clippings.cycleViewStyle');
+    await treeBecomes(api, FLAT_VIEW);
+    // The tree is flat before and after the presses, so wait for a refresh
+    // they caused before checking it; each press schedules a whole-tree one.
+    const refreshed = nextEvent('a root refresh', api.test.tree.onDidChange);
+    await Promise.all([1, 2, 3].map(() => exec('clippings.cycleViewStyle')));
+    assert.deepEqual(style(), { flat: true, tagsOnly: false });
+    await refreshed;
+    await treeBecomes(api, FLAT_VIEW);
+  });
+
+  it('steps from the style an unfinished Show Flat View is writing', async () => {
+    await Promise.all([exec('clippings.showFlatView'), exec('clippings.cycleViewStyle')]);
+    assert.deepEqual(style(), { flat: false, tagsOnly: true });
+    await treeBecomes(api, TAGS_ONLY_VIEW);
+  });
+
+  it('treats flat and tags only both set in settings as tags only', async () => {
+    await setSetting('tree.flat', true);
+    await setSetting('tree.tagsOnly', true);
+    try {
+      await treeBecomes(api, TAGS_ONLY_VIEW);
+      assert.deepEqual(style(), { flat: undefined, tagsOnly: undefined });
+      await exec('clippings.cycleViewStyle');
+      assert.deepEqual(style(), { flat: false, tagsOnly: false });
+      await treeBecomes(api, DEFAULT_TREE);
+    } finally {
+      await setSetting('tree.tagsOnly', undefined);
+      await setSetting('tree.flat', undefined);
+    }
+  });
+
+  it('a restart keeps the cycled style', async () => {
+    await exec('clippings.cycleViewStyle');
+    await treeBecomes(api, FLAT_VIEW);
+    await exec('clippings.restartServer');
+    await whenIdle(api);
+    await treeBecomes(api, FLAT_VIEW);
+  });
+
+  it('a cycle fired during a restart still reaches the new server', async () => {
+    await Promise.all([exec('clippings.restartServer'), exec('clippings.cycleViewStyle')]);
+    assert.deepEqual(style(), { flat: true, tagsOnly: false });
+    await whenIdle(api);
+    await treeBecomes(api, FLAT_VIEW);
   });
 });
