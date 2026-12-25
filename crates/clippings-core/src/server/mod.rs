@@ -16,10 +16,11 @@ use crate::index::{BufferEntry, EffectiveContext, Index};
 use crate::labels::unexpected_placeholder;
 use crate::navigate::navigate;
 use crate::pattern::{self, ScanPattern};
+use crate::problems::{diagnostics, fingerprint, severity_warnings};
 use crate::protocol::{self as p, method, FileEvent, InitializeParams, StatusParams};
 use crate::roots::{resolve_roots, walked_roots, Roots};
 use crate::scanner::{scan_file, scan_text};
-use crate::settings::{Settings, StatusBarMode};
+use crate::settings::{ProblemsScope, Settings, StatusBarMode};
 use crate::status::summarize;
 use crate::styles::{colour_warnings, Resolver};
 use crate::uri::{scheme, uri_to_path};
@@ -60,6 +61,14 @@ pub enum Work {
     },
     /// Events from the notify fallback; `None` means the watcher failed.
     Files(Option<Vec<FileEvent>>),
+}
+
+/// What was last published for a URI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Published {
+    fingerprint: u64,
+    /// Built from an open document, not from a file on disk.
+    from_document: bool,
 }
 
 pub struct Server {
@@ -109,6 +118,8 @@ pub struct Server {
     work_tx: Sender<Work>,
     pub work_rx: Receiver<Work>,
     last_status: Option<StatusParams>,
+    /// The diagnostics the client holds, by the URI they were published for.
+    problems: BTreeMap<String, Published>,
     /// Why the last `clippings/configure` payload could not be read.
     config_warning: Option<String>,
     /// Problems in `languages.customPatterns`, from the current
@@ -222,6 +233,7 @@ impl Server {
             work_tx,
             work_rx,
             last_status: None,
+            problems: BTreeMap::new(),
             config_warning: None,
             syntax_warnings: Vec::new(),
             comment_aware_ignored: false,
@@ -234,6 +246,17 @@ impl Server {
         let _ = self
             .out
             .send(Notification::new(method.to_string(), params).into());
+    }
+
+    fn publish(&self, uri: &str, version: Option<i32>, diagnostics: Vec<p::Diagnostic>) {
+        self.send_notification(
+            method::PUBLISH_DIAGNOSTICS,
+            p::PublishDiagnosticsParams {
+                uri: uri.to_string(),
+                version,
+                diagnostics,
+            },
+        );
     }
 
     fn send_request(&mut self, method: &str, params: impl Serialize) {
@@ -644,6 +667,7 @@ impl Server {
         let active_path = self.active_uri.as_deref().and_then(uri_to_path);
         let summary = summarize(&self.view, &self.settings, active_path.as_deref());
         let mut warnings = colour_warnings(&self.settings);
+        warnings.extend(severity_warnings(&self.settings));
         warnings.extend(self.config_warning.clone());
         warnings.extend(self.syntax_warnings.iter().cloned());
         let bad: Vec<String> = [
@@ -682,24 +706,31 @@ impl Server {
         let computed = guarded(uri, "decoration", || {
             // The buffer scan of this version, when there is one.
             let fresh = (doc.scanned != Some(doc.version)).then(|| self.scan_document(doc));
+            let todos = fresh.as_deref().unwrap_or(&doc.todos);
             let ranges = if doc.admitted {
-                let todos = fresh.as_deref().unwrap_or(&doc.todos);
                 decorate(doc.text.as_bytes(), todos, &self.settings, &self.pattern)
             } else {
                 BTreeMap::new()
             };
+            let diags = (self.settings.general.problems != ProblemsScope::None).then(|| {
+                if doc.admitted {
+                    diagnostics(todos, &self.settings)
+                } else {
+                    Vec::new()
+                }
+            });
             let resolver = Resolver::new(&self.settings);
             let new_styles: BTreeMap<String, _> = ranges
                 .keys()
                 .filter(|k| !self.sent_styles.contains(*k))
                 .map(|k| (k.clone(), resolver.style(k)))
                 .collect();
-            (fresh, ranges, new_styles)
+            (fresh, ranges, new_styles, diags)
         });
-        let Some((fresh, ranges, new_styles)) = computed else {
+        let Some((fresh, ranges, new_styles, diags)) = computed else {
             return;
         };
-        let (doc_uri, version) = (doc.uri.clone(), doc.version);
+        let (doc_uri, version, admitted) = (doc.uri.clone(), doc.version, doc.admitted);
         if let (Some(todos), Some(d)) = (fresh, self.docs.get_mut(uri)) {
             d.todos = todos;
             d.scanned = Some(d.version);
@@ -722,6 +753,41 @@ impl Server {
                 version,
                 generation: self.style_generation,
                 ranges,
+            },
+        );
+        if let Some(diags) = diags {
+            self.publish_document(uri, version, admitted, diags);
+        }
+    }
+
+    /// Publishes an open document's diagnostics when they differ from what
+    /// the client holds for its URI.
+    fn publish_document(
+        &mut self,
+        uri: &str,
+        version: i32,
+        admitted: bool,
+        diags: Vec<p::Diagnostic>,
+    ) {
+        let entry = self.problems.get(uri).copied();
+        if diags.is_empty() {
+            // The disk result of a document that is not admitted stays listed.
+            if entry.is_some_and(|e| admitted || e.from_document) {
+                self.publish(uri, Some(version), diags);
+                self.problems.remove(uri);
+            }
+            return;
+        }
+        // An equal list from disk is taken over without sending it again.
+        let fingerprint = fingerprint(&diags);
+        if entry.map(|e| e.fingerprint) != Some(fingerprint) {
+            self.publish(uri, Some(version), diags);
+        }
+        self.problems.insert(
+            uri.to_string(),
+            Published {
+                fingerprint,
+                from_document: true,
             },
         );
     }
@@ -749,6 +815,11 @@ impl Server {
                     styles: BTreeMap::new(),
                 },
             );
+            for uri in self.docs.uris() {
+                self.decorations_due.insert(uri, now);
+            }
+        }
+        if changes.problems {
             for uri in self.docs.uris() {
                 self.decorations_due.insert(uri, now);
             }

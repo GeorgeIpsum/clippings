@@ -1131,3 +1131,299 @@ fn a_server_started_with_an_ignored_comment_aware_flag_has_it_set() {
     );
     assert!(s.comment_aware_ignored);
 }
+
+// ---- Problems panel ----
+
+/// The params of every `textDocument/publishDiagnostics` sent so far, oldest
+/// first. Drains the channel.
+fn published_raw(rx: &Receiver<Message>) -> Vec<Value> {
+    rx.try_iter()
+        .filter_map(|m| match m {
+            Message::Notification(n) if n.method == method::PUBLISH_DIAGNOSTICS => Some(n.params),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `(uri, version, messages)` of each publish.
+fn summary(raw: &[Value]) -> Vec<(String, Option<i64>, Vec<String>)> {
+    raw.iter()
+        .map(|p| {
+            let messages = p["diagnostics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|d| d["message"].as_str().unwrap().to_string())
+                .collect();
+            (
+                p["uri"].as_str().unwrap().to_string(),
+                p.get("version").map(|v| v.as_i64().unwrap()),
+                messages,
+            )
+        })
+        .collect()
+}
+
+fn published(rx: &Receiver<Message>) -> Vec<(String, Option<i64>, Vec<String>)> {
+    summary(&published_raw(rx))
+}
+
+/// One expected entry of `published`.
+fn publish_of(
+    uri: &str,
+    version: Option<i64>,
+    messages: &[&str],
+) -> (String, Option<i64>, Vec<String>) {
+    (
+        uri.to_string(),
+        version,
+        messages.iter().map(|m| m.to_string()).collect(),
+    )
+}
+
+fn configure(s: &mut Server, settings: Value, now: Instant) {
+    s.handle_notification(notification(method::CONFIGURE, settings), now);
+}
+
+/// Replaces the whole text of an open document.
+fn change(s: &mut Server, uri: &str, version: i32, text: &str, now: Instant) {
+    s.handle_notification(
+        notification(
+            method::DID_CHANGE,
+            json!({ "textDocument": { "uri": uri, "version": version }, "contentChanges": [{ "text": text }] }),
+        ),
+        now,
+    );
+}
+
+/// Settings with the `open files` scope and no highlight delay.
+fn problems_open_files() -> Value {
+    json!({ "general": { "problems": "open files" }, "highlights": { "highlightDelay": 0 } })
+}
+
+#[test]
+fn with_problems_off_nothing_is_published() {
+    let (_t, root) = workspace();
+    let (mut s, rx) = server(
+        &root,
+        json!({ "highlights": { "highlightDelay": 0 } }),
+        Arc::new(NativeFs),
+    );
+    let now = Instant::now();
+    open(
+        &mut s,
+        &file_uri(&root.join("open.ts")),
+        "// TODO one\n",
+        now,
+    );
+    s.tick(now);
+    assert_eq!(published(&rx), vec![]);
+    assert!(s.problems.is_empty());
+}
+
+#[test]
+fn opening_a_document_publishes_its_diagnostics_with_its_version() {
+    let (_t, root) = workspace();
+    let (mut s, rx) = server(&root, problems_open_files(), Arc::new(NativeFs));
+    let now = Instant::now();
+    let uri = file_uri(&root.join("open.ts"));
+    open(&mut s, &uri, "// TODO one\n// FIXME two\n", now);
+    s.tick(now);
+    let raw = published_raw(&rx);
+    assert_eq!(
+        summary(&raw),
+        vec![publish_of(&uri, Some(1), &["one", "two"])]
+    );
+    let first = &raw[0]["diagnostics"][0];
+    assert_eq!(first["severity"], 3);
+    assert_eq!(first["source"], "Clippings");
+    assert_eq!(first["code"], "TODO");
+    assert_eq!(
+        first["range"],
+        json!({ "start": { "line": 0, "character": 3 }, "end": { "line": 0, "character": 7 } })
+    );
+    assert!(s.problems[&uri].from_document);
+}
+
+#[test]
+fn an_edit_that_leaves_the_todos_alone_publishes_nothing() {
+    let (_t, root) = workspace();
+    let (mut s, rx) = server(&root, problems_open_files(), Arc::new(NativeFs));
+    let now = Instant::now();
+    let uri = file_uri(&root.join("open.ts"));
+    open(&mut s, &uri, "// TODO one\n// FIXME two\n", now);
+    s.tick(now);
+    assert_eq!(published(&rx).len(), 1);
+
+    change(
+        &mut s,
+        &uri,
+        2,
+        "// TODO one\n// FIXME two\nlet x = 1;\n",
+        now,
+    );
+    s.tick(now);
+    assert_eq!(published(&rx), vec![]);
+
+    change(&mut s, &uri, 3, "// TODO three\n", now);
+    s.tick(now);
+    assert_eq!(published(&rx), vec![publish_of(&uri, Some(3), &["three"])]);
+
+    change(&mut s, &uri, 4, "let x;\n", now);
+    s.tick(now);
+    assert_eq!(published(&rx), vec![publish_of(&uri, Some(4), &[])]);
+    assert!(!s.problems.contains_key(&uri));
+
+    change(&mut s, &uri, 5, "let y;\n", now);
+    s.tick(now);
+    assert_eq!(published(&rx), vec![], "already cleared");
+}
+
+#[test]
+fn diagnostics_do_not_depend_on_highlights_enabled() {
+    let (_t, root) = workspace();
+    let mut settings = problems_open_files();
+    settings["highlights"]["enabled"] = json!(false);
+    let (mut s, rx) = server(&root, settings, Arc::new(NativeFs));
+    let now = Instant::now();
+    let uri = file_uri(&root.join("open.ts"));
+    open(&mut s, &uri, "// TODO one\n", now);
+    s.tick(now);
+    assert_eq!(published(&rx), vec![publish_of(&uri, Some(1), &["one"])]);
+}
+
+#[test]
+fn a_document_that_is_not_admitted_gets_no_diagnostics() {
+    let (_t, root) = workspace();
+    let mut settings = problems_open_files();
+    settings["filtering"] = json!({ "excludeGlobs": ["src/**"] });
+    let (mut s, rx) = server(&root, settings, Arc::new(NativeFs));
+    let now = Instant::now();
+    let uri = file_uri(&root.join("src/open.ts"));
+    open(&mut s, &uri, "// TODO one\n", now);
+    s.tick(now);
+    assert_eq!(published(&rx), vec![]);
+}
+
+#[test]
+fn a_document_that_is_no_longer_admitted_loses_its_diagnostics() {
+    let (_t, root) = workspace();
+    let (mut s, rx) = server(&root, problems_open_files(), Arc::new(NativeFs));
+    let now = Instant::now();
+    let uri = file_uri(&root.join("src/open.ts"));
+    open(&mut s, &uri, "// TODO one\n", now);
+    s.tick(now);
+    assert_eq!(published(&rx), vec![publish_of(&uri, Some(1), &["one"])]);
+
+    let mut settings = problems_open_files();
+    settings["filtering"] = json!({ "excludeGlobs": ["src/**"] });
+    configure(&mut s, settings, now);
+    s.tick(now);
+    assert_eq!(published(&rx), vec![publish_of(&uri, Some(1), &[])]);
+    assert!(s.problems.is_empty());
+}
+
+#[test]
+fn turning_problems_on_publishes_for_documents_already_open() {
+    let (_t, root) = workspace();
+    let (mut s, rx) = server(
+        &root,
+        json!({ "highlights": { "highlightDelay": 0 } }),
+        Arc::new(NativeFs),
+    );
+    let now = Instant::now();
+    let uri = file_uri(&root.join("open.ts"));
+    open(&mut s, &uri, "// TODO one\n", now);
+    s.tick(now);
+    assert_eq!(published(&rx), vec![]);
+
+    configure(&mut s, problems_open_files(), now);
+    s.tick(now);
+    assert_eq!(published(&rx), vec![publish_of(&uri, Some(1), &["one"])]);
+}
+
+#[test]
+fn a_panicking_document_keeps_its_diagnostics() {
+    let (_t, root) = workspace();
+    let (mut s, rx) = server(&root, problems_open_files(), Arc::new(NativeFs));
+    let now = Instant::now();
+    let bad = file_uri(&root.join("bad.ts"));
+    open(&mut s, &bad, "// TODO one\n", now);
+    s.tick(now);
+    assert_eq!(published(&rx), vec![publish_of(&bad, Some(1), &["one"])]);
+    let before = s.problems[&bad];
+
+    PANIC_ON.with(|p| *p.borrow_mut() = Some(bad.clone()));
+    change(&mut s, &bad, 2, "// TODO two\n", now);
+    s.tick(now + BUFFER_DELAY);
+    PANIC_ON.with(|p| *p.borrow_mut() = None);
+    assert_eq!(published(&rx), vec![]);
+    assert_eq!(s.problems[&bad], before);
+}
+
+#[test]
+fn an_invalid_problem_severity_is_a_status_warning() {
+    let (_t, root) = workspace();
+    let mut settings = problems_open_files();
+    settings["highlights"]["customHighlight"] = json!({ "TODO": { "problemSeverity": "fatal" } });
+    let (mut s, rx) = server(&root, settings, Arc::new(NativeFs));
+    s.send_status();
+    let warnings = s.last_status.as_ref().unwrap().warnings.clone();
+    let expected = "Invalid problem severity: customHighlight.TODO.problemSeverity (fatal)";
+    assert!(warnings.iter().any(|w| w == expected), "{warnings:?}");
+
+    let now = Instant::now();
+    open(
+        &mut s,
+        &file_uri(&root.join("open.ts")),
+        "// TODO one\n",
+        now,
+    );
+    s.tick(now);
+    assert_eq!(published_raw(&rx)[0]["diagnostics"][0]["severity"], 3);
+}
+
+#[test]
+fn diagnostics_follow_edits_without_auto_refresh() {
+    let (_t, root) = workspace();
+    let mut settings = problems_open_files();
+    settings["tree"] = json!({ "autoRefresh": false });
+    let (mut s, rx) = server(&root, settings, Arc::new(NativeFs));
+    let now = Instant::now();
+    let uri = file_uri(&root.join("open.ts"));
+    open(&mut s, &uri, "// TODO one\n", now);
+    s.tick(now);
+    change(&mut s, &uri, 2, "// TODO two\n", now);
+    s.tick(now);
+    assert_eq!(
+        published(&rx),
+        vec![
+            publish_of(&uri, Some(1), &["one"]),
+            publish_of(&uri, Some(2), &["two"]),
+        ]
+    );
+    assert!(s.index.buffer(&uri).is_none(), "the buffer feeds no index");
+}
+
+#[test]
+fn current_file_mode_lists_every_open_document() {
+    let (_t, root) = workspace();
+    let mut settings = problems_open_files();
+    settings["tree"] = json!({ "scanMode": "current file" });
+    let (mut s, rx) = server(&root, settings, Arc::new(NativeFs));
+    let now = Instant::now();
+    let first = file_uri(&root.join("open.ts"));
+    let second = file_uri(&root.join("other.ts"));
+    open(&mut s, &first, "// TODO one\n", now);
+    open(&mut s, &second, "// FIXME two\n", now);
+    s.tick(now);
+    let mut got = published(&rx);
+    got.sort();
+    assert_eq!(
+        got,
+        vec![
+            publish_of(&first, Some(1), &["one"]),
+            publish_of(&second, Some(1), &["two"]),
+        ]
+    );
+}
