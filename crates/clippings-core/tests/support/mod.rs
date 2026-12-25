@@ -111,3 +111,42 @@ pub fn build_fixture(root: &Path) {
     write(root, ".rgignore", "scratch/\n");
     write(root, "scratch/notes.txt", "// TODO ignored by rgignore\n");
 }
+
+/// Builds the detection fixture: files that tell the regex path, the
+/// comment path and whole-word matching apart. It is separate from
+/// [`build_fixture`] so the two older goldens do not move. No repository
+/// and no ignore files: every file is scanned.
+pub fn build_detection_fixture(root: &Path) {
+    write(
+        root,
+        "java/Doc.java",
+        "/**\n * TODO javadoc line\n * FIXME closes here */\nclass Doc { int TODO = 1; } // HACK trailing\n",
+    );
+    write(
+        root,
+        "web/App.vue",
+        "<!-- TODO markup -->\n<script>\n// FIXME script\nconst u = \"http://TODO\";\n</script>\n",
+    );
+    write(
+        root,
+        "docs/guide.md",
+        "# BUG fixes\n\nTODO plain text\n- [ ] task item\n1. TODO numbered\n<!--\nFIXME inside html\n-->\n",
+    );
+    write(
+        root,
+        "src/strings.ts",
+        "const a = \"// TODO in a string\";\nconst b = 'x'; // TODO after a string\n// see TODO later\n",
+    );
+    write(
+        root,
+        "src/words.ts",
+        "// TODOS plural\n// BUGGY word\n// BUG real\n",
+    );
+    write(
+        root,
+        "infra/main.bicep",
+        "// TODO bicep line\n# TODO not bicep\n/*\n  FIXME bicep block\n*/\n",
+    );
+    write(root, "Justfile", "# TODO just recipe\n");
+    write(root, "notes.txt", "TODO plain file\n");
+}

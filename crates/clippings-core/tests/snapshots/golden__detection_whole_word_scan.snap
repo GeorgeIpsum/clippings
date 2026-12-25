@@ -1,0 +1,507 @@
+---
+source: crates/clippings-core/tests/golden.rs
+expression: report
+---
+{
+  "files": [
+    {
+      "path": "Justfile",
+      "todos": [
+        {
+          "start": {
+            "line": 0,
+            "character": 0
+          },
+          "end": {
+            "line": 0,
+            "character": 6
+          },
+          "textEnd": {
+            "line": 0,
+            "character": 18
+          },
+          "tagStart": {
+            "line": 0,
+            "character": 2
+          },
+          "tagEnd": {
+            "line": 0,
+            "character": 6
+          },
+          "tag": "TODO",
+          "subTag": null,
+          "before": "",
+          "after": "just recipe",
+          "extraLines": []
+        }
+      ]
+    },
+    {
+      "path": "docs/guide.md",
+      "todos": [
+        {
+          "start": {
+            "line": 0,
+            "character": 0
+          },
+          "end": {
+            "line": 0,
+            "character": 5
+          },
+          "textEnd": {
+            "line": 0,
+            "character": 11
+          },
+          "tagStart": {
+            "line": 0,
+            "character": 2
+          },
+          "tagEnd": {
+            "line": 0,
+            "character": 5
+          },
+          "tag": "BUG",
+          "subTag": null,
+          "before": "",
+          "after": "fixes",
+          "extraLines": []
+        },
+        {
+          "start": {
+            "line": 2,
+            "character": 0
+          },
+          "end": {
+            "line": 2,
+            "character": 4
+          },
+          "textEnd": {
+            "line": 2,
+            "character": 15
+          },
+          "tagStart": {
+            "line": 2,
+            "character": 0
+          },
+          "tagEnd": {
+            "line": 2,
+            "character": 4
+          },
+          "tag": "TODO",
+          "subTag": null,
+          "before": "",
+          "after": "plain text",
+          "extraLines": []
+        },
+        {
+          "start": {
+            "line": 3,
+            "character": 0
+          },
+          "end": {
+            "line": 3,
+            "character": 5
+          },
+          "textEnd": {
+            "line": 3,
+            "character": 15
+          },
+          "tagStart": {
+            "line": 3,
+            "character": 2
+          },
+          "tagEnd": {
+            "line": 3,
+            "character": 5
+          },
+          "tag": "[ ]",
+          "subTag": null,
+          "before": "",
+          "after": "task item",
+          "extraLines": []
+        },
+        {
+          "start": {
+            "line": 4,
+            "character": 0
+          },
+          "end": {
+            "line": 4,
+            "character": 7
+          },
+          "textEnd": {
+            "line": 4,
+            "character": 16
+          },
+          "tagStart": {
+            "line": 4,
+            "character": 3
+          },
+          "tagEnd": {
+            "line": 4,
+            "character": 7
+          },
+          "tag": "TODO",
+          "subTag": null,
+          "before": "",
+          "after": "numbered",
+          "extraLines": []
+        },
+        {
+          "start": {
+            "line": 6,
+            "character": 0
+          },
+          "end": {
+            "line": 6,
+            "character": 5
+          },
+          "textEnd": {
+            "line": 6,
+            "character": 17
+          },
+          "tagStart": {
+            "line": 6,
+            "character": 0
+          },
+          "tagEnd": {
+            "line": 6,
+            "character": 5
+          },
+          "tag": "FIXME",
+          "subTag": null,
+          "before": "",
+          "after": "inside html",
+          "extraLines": []
+        }
+      ]
+    },
+    {
+      "path": "infra/main.bicep",
+      "todos": [
+        {
+          "start": {
+            "line": 0,
+            "character": 0
+          },
+          "end": {
+            "line": 0,
+            "character": 7
+          },
+          "textEnd": {
+            "line": 0,
+            "character": 18
+          },
+          "tagStart": {
+            "line": 0,
+            "character": 3
+          },
+          "tagEnd": {
+            "line": 0,
+            "character": 7
+          },
+          "tag": "TODO",
+          "subTag": null,
+          "before": "",
+          "after": "bicep line",
+          "extraLines": []
+        },
+        {
+          "start": {
+            "line": 1,
+            "character": 0
+          },
+          "end": {
+            "line": 1,
+            "character": 6
+          },
+          "textEnd": {
+            "line": 1,
+            "character": 16
+          },
+          "tagStart": {
+            "line": 1,
+            "character": 2
+          },
+          "tagEnd": {
+            "line": 1,
+            "character": 6
+          },
+          "tag": "TODO",
+          "subTag": null,
+          "before": "",
+          "after": "not bicep",
+          "extraLines": []
+        },
+        {
+          "start": {
+            "line": 3,
+            "character": 0
+          },
+          "end": {
+            "line": 3,
+            "character": 7
+          },
+          "textEnd": {
+            "line": 3,
+            "character": 19
+          },
+          "tagStart": {
+            "line": 3,
+            "character": 2
+          },
+          "tagEnd": {
+            "line": 3,
+            "character": 7
+          },
+          "tag": "FIXME",
+          "subTag": null,
+          "before": "",
+          "after": "bicep block",
+          "extraLines": []
+        }
+      ]
+    },
+    {
+      "path": "java/Doc.java",
+      "todos": [
+        {
+          "start": {
+            "line": 3,
+            "character": 28
+          },
+          "end": {
+            "line": 3,
+            "character": 35
+          },
+          "textEnd": {
+            "line": 3,
+            "character": 44
+          },
+          "tagStart": {
+            "line": 3,
+            "character": 31
+          },
+          "tagEnd": {
+            "line": 3,
+            "character": 35
+          },
+          "tag": "HACK",
+          "subTag": null,
+          "before": "class Doc { int TODO = 1; }",
+          "after": "trailing",
+          "extraLines": []
+        }
+      ]
+    },
+    {
+      "path": "notes.txt",
+      "todos": [
+        {
+          "start": {
+            "line": 0,
+            "character": 0
+          },
+          "end": {
+            "line": 0,
+            "character": 4
+          },
+          "textEnd": {
+            "line": 0,
+            "character": 15
+          },
+          "tagStart": {
+            "line": 0,
+            "character": 0
+          },
+          "tagEnd": {
+            "line": 0,
+            "character": 4
+          },
+          "tag": "TODO",
+          "subTag": null,
+          "before": "",
+          "after": "plain file",
+          "extraLines": []
+        }
+      ]
+    },
+    {
+      "path": "src/strings.ts",
+      "todos": [
+        {
+          "start": {
+            "line": 0,
+            "character": 11
+          },
+          "end": {
+            "line": 0,
+            "character": 18
+          },
+          "textEnd": {
+            "line": 0,
+            "character": 32
+          },
+          "tagStart": {
+            "line": 0,
+            "character": 14
+          },
+          "tagEnd": {
+            "line": 0,
+            "character": 18
+          },
+          "tag": "TODO",
+          "subTag": null,
+          "before": "const a = \"",
+          "after": "in a string\";",
+          "extraLines": []
+        },
+        {
+          "start": {
+            "line": 1,
+            "character": 15
+          },
+          "end": {
+            "line": 1,
+            "character": 22
+          },
+          "textEnd": {
+            "line": 1,
+            "character": 37
+          },
+          "tagStart": {
+            "line": 1,
+            "character": 18
+          },
+          "tagEnd": {
+            "line": 1,
+            "character": 22
+          },
+          "tag": "TODO",
+          "subTag": null,
+          "before": "const b = 'x';",
+          "after": "after a string",
+          "extraLines": []
+        }
+      ]
+    },
+    {
+      "path": "src/words.ts",
+      "todos": [
+        {
+          "start": {
+            "line": 2,
+            "character": 0
+          },
+          "end": {
+            "line": 2,
+            "character": 6
+          },
+          "textEnd": {
+            "line": 2,
+            "character": 11
+          },
+          "tagStart": {
+            "line": 2,
+            "character": 3
+          },
+          "tagEnd": {
+            "line": 2,
+            "character": 6
+          },
+          "tag": "BUG",
+          "subTag": null,
+          "before": "",
+          "after": "real",
+          "extraLines": []
+        }
+      ]
+    },
+    {
+      "path": "web/App.vue",
+      "todos": [
+        {
+          "start": {
+            "line": 0,
+            "character": 0
+          },
+          "end": {
+            "line": 0,
+            "character": 9
+          },
+          "textEnd": {
+            "line": 0,
+            "character": 20
+          },
+          "tagStart": {
+            "line": 0,
+            "character": 5
+          },
+          "tagEnd": {
+            "line": 0,
+            "character": 9
+          },
+          "tag": "TODO",
+          "subTag": null,
+          "before": "",
+          "after": "markup",
+          "extraLines": []
+        },
+        {
+          "start": {
+            "line": 2,
+            "character": 0
+          },
+          "end": {
+            "line": 2,
+            "character": 8
+          },
+          "textEnd": {
+            "line": 2,
+            "character": 15
+          },
+          "tagStart": {
+            "line": 2,
+            "character": 3
+          },
+          "tagEnd": {
+            "line": 2,
+            "character": 8
+          },
+          "tag": "FIXME",
+          "subTag": null,
+          "before": "",
+          "after": "script",
+          "extraLines": []
+        },
+        {
+          "start": {
+            "line": 3,
+            "character": 16
+          },
+          "end": {
+            "line": 3,
+            "character": 22
+          },
+          "textEnd": {
+            "line": 3,
+            "character": 24
+          },
+          "tagStart": {
+            "line": 3,
+            "character": 18
+          },
+          "tagEnd": {
+            "line": 3,
+            "character": 22
+          },
+          "tag": "TODO",
+          "subTag": null,
+          "before": "const u = \"http:",
+          "after": "\";",
+          "extraLines": []
+        }
+      ]
+    }
+  ]
+}

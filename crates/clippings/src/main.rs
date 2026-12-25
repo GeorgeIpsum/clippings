@@ -63,6 +63,12 @@ enum Command {
         /// Do not honour .gitignore, .ignore or .rgignore files.
         #[arg(long)]
         no_ignore: bool,
+        /// Count a tag only as the first token of a comment (clippings.regex.commentAware).
+        #[arg(long)]
+        comment_aware: bool,
+        /// Match tags as whole words (clippings.regex.wholeWord).
+        #[arg(long)]
+        whole_word: bool,
         /// Print a JSON report instead of one line per todo.
         #[arg(long)]
         json: bool,
@@ -85,10 +91,26 @@ enum Command {
         /// Do not honour .gitignore, .ignore or .rgignore files.
         #[arg(long)]
         no_ignore: bool,
+        /// Count a tag only as the first token of a comment (clippings.regex.commentAware).
+        #[arg(long)]
+        comment_aware: bool,
+        /// Match tags as whole words (clippings.regex.wholeWord).
+        #[arg(long)]
+        whole_word: bool,
     },
 }
 
-fn load_config(config: Option<PathBuf>, hidden: bool, no_ignore: bool) -> Result<CoreConfig> {
+/// The configuration for `scan` and `watch`: the `--config` file, or the
+/// defaults, with the command-line flags applied on top. A flag only ever
+/// turns its setting on (or, for `--no-ignore`, off); it never undoes what
+/// the file says.
+fn load_config(
+    config: Option<PathBuf>,
+    hidden: bool,
+    no_ignore: bool,
+    comment_aware: bool,
+    whole_word: bool,
+) -> Result<CoreConfig> {
     let mut cfg: CoreConfig = match config {
         Some(p) => serde_json::from_slice(
             &std::fs::read(&p).with_context(|| format!("reading {}", p.display()))?,
@@ -97,6 +119,8 @@ fn load_config(config: Option<PathBuf>, hidden: bool, no_ignore: bool) -> Result
     };
     cfg.include_hidden_files |= hidden;
     cfg.respect_ignore_files &= !no_ignore;
+    cfg.comment_aware |= comment_aware;
+    cfg.whole_word |= whole_word;
     Ok(cfg)
 }
 
@@ -147,9 +171,11 @@ fn main() -> Result<()> {
             config,
             hidden,
             no_ignore,
+            comment_aware,
+            whole_word,
             json,
         } => {
-            let cfg = load_config(config, hidden, no_ignore)?;
+            let cfg = load_config(config, hidden, no_ignore, comment_aware, whole_word)?;
             let roots = canonical(&roots)?;
             let report = scan_report(&roots, &cfg, Arc::new(NativeFs))?;
             let mut out = std::io::stdout();
@@ -190,7 +216,12 @@ fn main() -> Result<()> {
             config,
             hidden,
             no_ignore,
-        } => watch::run(canonical(&roots)?, load_config(config, hidden, no_ignore)?)?,
+            comment_aware,
+            whole_word,
+        } => watch::run(
+            canonical(&roots)?,
+            load_config(config, hidden, no_ignore, comment_aware, whole_word)?,
+        )?,
     }
     Ok(())
 }
