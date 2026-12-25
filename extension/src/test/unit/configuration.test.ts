@@ -1,5 +1,5 @@
 import * as assert from 'node:assert/strict';
-import { buildConfiguration, effectiveView, nextViewStyle, trueKeys, viewStateOf } from '../../config/configuration';
+import { buildConfiguration, effectiveView, nextExpanded, nextViewStyle, trueKeys, viewStateOf } from '../../config/configuration';
 import type { PersistedViewState } from '../../state/viewState';
 
 const empty: PersistedViewState = { currentFilter: '', filtered: false, includeGlobs: [], excludeGlobs: [] };
@@ -90,5 +90,23 @@ describe('next view style', () => {
     for (const start of [tree, flat, tagsOnly]) {
       assert.deepEqual(nextViewStyle(nextViewStyle(nextViewStyle(start))), start);
     }
+  });
+
+  // The server rejects such a configuration and renders the defaults, so the
+  // step has to start from tree view too.
+  it('reads a non-boolean setting as off', () => {
+    assert.deepEqual(nextViewStyle({ flat: 'yes', tagsOnly: 'yes' } as never), flat);
+    assert.deepEqual(nextViewStyle({ flat: 'yes', tagsOnly: false } as never), flat);
+  });
+});
+
+describe('next expanded', () => {
+  it('flips the flag', () => {
+    assert.equal(nextExpanded({ expanded: false }), true);
+    assert.equal(nextExpanded({ expanded: true }), false);
+  });
+
+  it('reads a non-boolean setting as collapsed', () => {
+    assert.equal(nextExpanded({ expanded: 'yes' } as never), true);
   });
 });
