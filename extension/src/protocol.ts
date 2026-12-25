@@ -38,6 +38,7 @@ export interface Range {
 
 export type RevealBehaviour = 'start of line' | 'start of todo' | 'end of todo';
 export type StatusBarMode = 'none' | 'total' | 'tags' | 'top three' | 'current file';
+export type ProblemsScope = 'none' | 'open files' | 'workspace';
 export type ScanMode = 'workspace' | 'workspace only' | 'open files' | 'current file';
 export type UseBuiltInExcludes = 'none' | 'file excludes' | 'search excludes' | 'file and search excludes';
 
@@ -63,6 +64,7 @@ export interface Attributes {
   hideFromTree?: boolean;
   hideFromStatusBar?: boolean;
   hideFromActivityBar?: boolean;
+  problemSeverity?: string;
 }
 
 export interface General {
@@ -77,6 +79,7 @@ export interface General {
   tagGroups: Record<string, string[]>;
   tags: string[];
   showActivityBarBadge: boolean;
+  problems: ProblemsScope;
 }
 
 export interface Highlights {
