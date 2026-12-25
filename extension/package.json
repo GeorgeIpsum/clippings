@@ -1187,6 +1187,12 @@
             "type": "boolean",
             "scope": "window"
           },
+          "clippings.tree.buttons.cycleViewStyle": {
+            "default": false,
+            "markdownDescription": "Show a single button in the tree view title bar that cycles the view style (tree, flat, tags only).",
+            "type": "boolean",
+            "scope": "window"
+          },
           "clippings.tree.buttons.groupByTag": {
             "default": true,
             "markdownDescription": "Show a button in the tree view title bar to enable grouping items by tag.",
@@ -1214,6 +1220,12 @@
           "clippings.tree.buttons.expand": {
             "default": true,
             "markdownDescription": "Show a button in the tree view title bar to expand or collapse the whole tree.",
+            "type": "boolean",
+            "scope": "window"
+          },
+          "clippings.tree.buttons.toggleExpansion": {
+            "default": false,
+            "markdownDescription": "Show a single button in the tree view title bar that toggles between expanding and collapsing the whole tree.",
             "type": "boolean",
             "scope": "window"
           },

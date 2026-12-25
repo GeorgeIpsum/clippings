@@ -117,4 +117,21 @@ describe('context keys', () => {
       await setSetting('tree.hideTreeWhenEmpty', undefined);
     }
   });
+
+  it('follow the single-button settings without moving the old buttons', async () => {
+    assert.equal(key('show-cycle-view-style-button'), false);
+    assert.equal(key('show-toggle-expansion-button'), false);
+    await setSetting('tree.buttons.cycleViewStyle', true);
+    await setSetting('tree.buttons.toggleExpansion', true);
+    try {
+      assert.equal(key('show-cycle-view-style-button'), true);
+      assert.equal(key('show-toggle-expansion-button'), true);
+      assert.equal(key('show-view-style-button'), true);
+      assert.equal(key('show-expand-button'), true);
+    } finally {
+      await setSetting('tree.buttons.toggleExpansion', undefined);
+      await setSetting('tree.buttons.cycleViewStyle', undefined);
+    }
+    assert.equal(key('show-cycle-view-style-button'), false);
+  });
 });

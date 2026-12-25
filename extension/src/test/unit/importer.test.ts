@@ -9,10 +9,10 @@ const manifest = JSON.parse(readFileSync(resolve(__dirname, '../../../package.js
 };
 
 describe('importer keys', () => {
-  it('cover exactly the manifest settings: 61 carried and 4 new', () => {
+  it('cover exactly the manifest settings: 61 carried and 6 new', () => {
     const declared = manifest.contributes.configuration.flatMap((g) => Object.keys(g.properties)).sort();
     assert.equal(CARRIED_KEYS.length, 61);
-    assert.equal(NEW_KEYS.length, 4);
+    assert.equal(NEW_KEYS.length, 6);
     assert.deepEqual(CLIPPINGS_KEYS.map((k) => `clippings.${k}`).sort(), declared);
     assert.equal(DROPPED_KEYS.length, 9);
   });
@@ -23,6 +23,9 @@ describe('importer keys', () => {
     assert.ok('skip' in mapSetting('general.debug', false));
     assert.deepEqual(mapSetting('ripgrep.ripgrepArgs', '--x'), {
       skip: 'todo-tree.ripgrep.ripgrepArgs has no Clippings equivalent',
+    });
+    assert.deepEqual(mapSetting('tree.buttons.cycleViewStyle', true), {
+      skip: 'todo-tree.tree.buttons.cycleViewStyle has no Clippings equivalent',
     });
   });
 });

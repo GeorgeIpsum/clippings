@@ -21,6 +21,8 @@ export function contextValues(settings: Settings, status: Pick<StatusParams, 'ha
     'clippings-show-refresh-button': b.refresh,
     'clippings-show-expand-button': b.expand,
     'clippings-show-export-button': b.export,
+    'clippings-show-cycle-view-style-button': b.cycleViewStyle,
+    'clippings-show-toggle-expansion-button': b.toggleExpansion,
     'clippings-expanded': view.expanded,
     'clippings-flat': view.flat,
     'clippings-tags-only': view.tagsOnly,

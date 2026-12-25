@@ -14,6 +14,8 @@ interface MenuItem {
 interface Setting {
   scope?: string;
   default?: unknown;
+  type?: string;
+  markdownDescription?: string;
 }
 interface Manifest {
   publisher: string;
@@ -65,15 +67,38 @@ describe('manifest', () => {
     }
   });
 
-  it('declares 65 settings, all window scoped except server.path', () => {
+  it('declares 67 settings, all window scoped except server.path', () => {
     const keys = Object.keys(settings);
-    assert.equal(keys.length, 65);
+    assert.equal(keys.length, 67);
     for (const key of keys) {
       assert.ok(key.startsWith('clippings.'), key);
       const expected = key === 'clippings.server.path' ? 'machine-overridable' : 'window';
       assert.equal(settings[key]?.scope, expected, key);
     }
     assert.equal((settings['clippings.filtering.builtInExcludes']?.default as string[]).length, 25);
+  });
+
+  it('declares the two single-button settings, off by default, after the buttons they mirror', () => {
+    const group = manifest.contributes.configuration.find((g) => g.title === 'Buttons');
+    assert.deepEqual(
+      Object.keys(group?.properties ?? {}).map((k) => k.replace('clippings.tree.buttons.', '')),
+      ['reveal', 'scanMode', 'viewStyle', 'cycleViewStyle', 'groupByTag', 'groupBySubTag', 'filter', 'refresh',
+       'expand', 'toggleExpansion', 'export'],
+    );
+    assert.deepEqual(settings['clippings.tree.buttons.cycleViewStyle'], {
+      default: false,
+      markdownDescription:
+        'Show a single button in the tree view title bar that cycles the view style (tree, flat, tags only).',
+      type: 'boolean',
+      scope: 'window',
+    });
+    assert.deepEqual(settings['clippings.tree.buttons.toggleExpansion'], {
+      default: false,
+      markdownDescription:
+        'Show a single button in the tree view title bar that toggles between expanding and collapsing the whole tree.',
+      type: 'boolean',
+      scope: 'window',
+    });
   });
 
   it('declares 37 commands in the Clippings category', () => {

@@ -66,7 +66,14 @@ export const CARRIED_KEYS = [
 ] as const;
 
 /** Clippings' own settings, which todo-tree never had. */
-export const NEW_KEYS = ['filtering.builtInExcludes', 'server.path', 'server.logLevel', 'trace.server'] as const;
+export const NEW_KEYS = [
+  'filtering.builtInExcludes',
+  'server.path',
+  'server.logLevel',
+  'trace.server',
+  'tree.buttons.cycleViewStyle',
+  'tree.buttons.toggleExpansion',
+] as const;
 
 /** todo-tree settings with no Clippings equivalent; `general.debug` maps to a log level. */
 export const DROPPED_KEYS = [
