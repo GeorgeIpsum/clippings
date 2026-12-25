@@ -61,13 +61,21 @@ fn write(path: &Path, text: &str) {
 }
 
 fn server(root: &Path, settings: Value, fs: Arc<dyn Fs>) -> (Server, Receiver<Message>) {
+    server_env(root, settings, fs, Arc::new(|_| None))
+}
+
+fn server_env(
+    root: &Path,
+    settings: Value,
+    fs: Arc<dyn Fs>,
+    env: Env,
+) -> (Server, Receiver<Message>) {
     let params: InitializeParams = serde_json::from_value(json!({
         "workspaceFolders": [{ "uri": file_uri(root), "name": "w" }],
         "initializationOptions": { "protocolVersion": 2, "settings": settings },
     }))
     .unwrap();
     let (tx, rx) = unbounded();
-    let env: Env = Arc::new(|_| None);
     (Server::new(tx, fs, env, &params), rx)
 }
 
@@ -182,11 +190,14 @@ fn events_in_pruned_directories_are_dropped_before_stat_or_rewalk() {
             (&root.join("src/c.ts"), p::FILE_CREATED),
         ],
     );
-    let answer = s.handle_request(Request::new(
-        RequestId::from(1),
-        method::CHILDREN.to_string(),
-        json!({ "parent": null }),
-    ));
+    let answer = s.handle_request(
+        Request::new(
+            RequestId::from(1),
+            method::CHILDREN.to_string(),
+            json!({ "parent": null }),
+        ),
+        started,
+    );
     assert!(answer.response_result.is_ok());
     assert!(
         started.elapsed() < Duration::from_secs(2),
@@ -576,11 +587,14 @@ fn configure(s: &mut Server, settings: Value) {
 
 /// Paths from the top of the tree to the todos of `uri`.
 fn found(s: &mut Server, uri: &str) -> usize {
-    let r = s.handle_request(Request::new(
-        RequestId::from(1),
-        method::FIND.to_string(),
-        json!({ "uri": uri, "line": null }),
-    ));
+    let r = s.handle_request(
+        Request::new(
+            RequestId::from(1),
+            method::FIND.to_string(),
+            json!({ "uri": uri, "line": null }),
+        ),
+        Instant::now(),
+    );
     r.response_result.unwrap()["paths"]
         .as_array()
         .unwrap()
@@ -2645,4 +2659,210 @@ fn a_new_scan_restarts_the_counts() {
         (&json!(s.scan_generation), &json!(2), &json!(100))
     );
     assert_ne!(m[0]["generation"], m[1]["generation"]);
+}
+
+/// The answer to a `clippings/scanDiagnostics` request received at `now`.
+fn scan_diagnostics(s: &mut Server, now: Instant) -> Value {
+    let r = s.handle_request(
+        Request::new(
+            RequestId::from(1),
+            method::SCAN_DIAGNOSTICS.to_string(),
+            json!({}),
+        ),
+        now,
+    );
+    r.response_result.unwrap()
+}
+
+#[test]
+fn scan_diagnostics_for_a_scanned_fixture() {
+    let (_t, root) = workspace();
+    let (mut s, _rx) = server(&root, json!({}), Arc::new(NativeFs));
+    let now = Instant::now();
+    s.start(now);
+    let w = next_walk(&s);
+    s.handle_work(w, now + ms(40));
+    s.tick(now + ms(40) + VIEW_DELAY);
+    let d = scan_diagnostics(&mut s, now + Duration::from_secs(81));
+    let mut keys: Vec<_> = d.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "arch",
+            "errors",
+            "index",
+            "instance",
+            "os",
+            "pid",
+            "protocolVersion",
+            "roots",
+            "scan",
+            "settings",
+            "state",
+            "threads",
+            "timings",
+            "uptimeMs",
+            "version",
+            "watcher"
+        ]
+    );
+    assert_eq!(d["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(d["protocolVersion"], crate::PROTOCOL_VERSION);
+    assert_eq!(d["instance"], json!(s.instance));
+    assert_eq!(
+        (&d["pid"], &d["uptimeMs"]),
+        (&json!(std::process::id()), &json!(81000))
+    );
+    assert_eq!(
+        (&d["os"], &d["arch"]),
+        (&json!(std::env::consts::OS), &json!(std::env::consts::ARCH))
+    );
+    assert!(d["threads"].as_u64().unwrap() >= 1);
+    let r = root.to_string_lossy();
+    assert_eq!(
+        d["roots"],
+        json!({
+            "workspaceFolders": [r], "treeRoots": [r], "scanRoots": [r],
+            "walkedRoots": [r], "fromRootFolder": false
+        })
+    );
+    assert_eq!(
+        d["watcher"],
+        json!({ "kind": "notify", "registered": true })
+    );
+    assert_eq!(
+        d["state"],
+        json!({
+            "scanning": false, "interrupted": false, "needsScan": false,
+            "error": null, "warnings": []
+        })
+    );
+    assert_eq!(
+        d["index"],
+        json!({
+            "diskFiles": 2, "diskTodos": 2, "openDocuments": 0,
+            "admittedDocuments": 0, "visibleTodos": 2
+        })
+    );
+    assert_eq!(d["scan"]["current"], Value::Null);
+    let last = &d["scan"]["last"];
+    assert_eq!(
+        (&last["trigger"], &last["outcome"], &last["filesScanned"]),
+        (&json!("startup"), &json!("completed"), &json!(2))
+    );
+    assert_eq!(d["scan"]["completedScans"], 1);
+    assert!(d["timings"]["lastWalkMs"].is_u64() && d["timings"]["lastViewBuildMs"].is_u64());
+    assert_eq!(d["errors"], json!([]));
+    assert_eq!(
+        d["settings"]["general"]["showScanningProgress"],
+        "status bar"
+    );
+}
+
+#[test]
+fn scan_diagnostics_with_client_watchers() {
+    let (_t, root) = workspace();
+    let params: InitializeParams = serde_json::from_value(json!({
+        "workspaceFolders": [{ "uri": file_uri(&root), "name": "w" }],
+        "capabilities": { "workspace": { "didChangeWatchedFiles": { "dynamicRegistration": true } } },
+        "initializationOptions": { "protocolVersion": 1, "settings": { "tree": { "scanAtStartup": false } } },
+    }))
+    .unwrap();
+    let (tx, _rx) = unbounded();
+    let mut s = Server::new(tx, Arc::new(NativeFs), Arc::new(|_| None), &params);
+    let now = Instant::now();
+    s.start(now);
+    open(&mut s, &file_uri(&root.join("b.ts")), "// TODO\n", now);
+    open(&mut s, "other:/x.ts", "// TODO\n", now);
+    let d = scan_diagnostics(&mut s, now);
+    assert_eq!(
+        d["watcher"],
+        json!({ "kind": "client", "registered": true })
+    );
+    assert_eq!(
+        (
+            &d["index"]["openDocuments"],
+            &d["index"]["admittedDocuments"]
+        ),
+        (&json!(2), &json!(1)),
+        "a scheme that is not scanned is open but not admitted"
+    );
+}
+
+#[test]
+fn scan_diagnostics_without_a_startup_scan() {
+    let (_t, root) = workspace();
+    let (mut s, _rx) = server(
+        &root,
+        json!({ "tree": { "scanAtStartup": false } }),
+        Arc::new(NativeFs),
+    );
+    let now = Instant::now();
+    s.start(now);
+    let d = scan_diagnostics(&mut s, now);
+    assert_eq!(d["state"]["needsScan"], true);
+    assert_eq!(
+        d["scan"],
+        json!({ "current": null, "last": null, "completedScans": 0 })
+    );
+    assert_eq!(d["index"]["diskFiles"], 0);
+    assert_eq!(
+        d["timings"],
+        json!({ "lastViewBuildMs": null, "lastWalkMs": null })
+    );
+}
+
+#[test]
+fn scan_diagnostics_with_an_invalid_regex() {
+    let (_t, root) = workspace();
+    let (mut s, _rx) = server(
+        &root,
+        json!({ "regex": { "regex": "(unclosed" } }),
+        Arc::new(NativeFs),
+    );
+    let now = Instant::now();
+    s.start(now);
+    let d = scan_diagnostics(&mut s, now);
+    let error = d["state"]["error"].as_str().unwrap();
+    assert!(error.contains("(unclosed"), "{error}");
+    assert_eq!(d["errors"][0]["source"], "configuration");
+    assert_eq!(d["errors"][0]["message"], error);
+    assert_eq!(d["settings"]["regex"]["regex"], "(unclosed");
+}
+
+#[test]
+fn scan_diagnostics_during_a_scan_have_a_live_current_record() {
+    let (_t, root) = workspace();
+    let (mut s, _rx, now, _w) = scanning(&root, json!({}));
+    let d = scan_diagnostics(&mut s, now + ms(70));
+    let current = &d["scan"]["current"];
+    assert_eq!(
+        (
+            &d["state"]["scanning"],
+            &current["durationMs"],
+            &current["trigger"]
+        ),
+        (&json!(true), &json!(70), &json!("refresh"))
+    );
+    assert_eq!(current["filesScanned"], 2, "live counters");
+    assert!(current.get("outcome").is_none());
+}
+
+#[test]
+fn scan_diagnostics_show_the_home_directory_as_a_tilde() {
+    let (_t, root) = workspace();
+    let home = root.parent().unwrap().to_string_lossy().into_owned();
+    let settings = json!({ "general": { "exportPath": format!("{home}/out.txt") } });
+    let env: Env = Arc::new(move |n| (n == "HOME").then(|| home.clone()));
+    let (mut s, _rx) = server_env(&root, settings, Arc::new(NativeFs), env);
+    let d = scan_diagnostics(&mut s, Instant::now());
+    assert_eq!(d["uptimeMs"], 0, "not started");
+    let name = root.file_name().unwrap().to_string_lossy();
+    // The root keeps the platform's separator.
+    assert_eq!(
+        d["roots"]["walkedRoots"],
+        json!([format!("~{}{name}", std::path::MAIN_SEPARATOR)])
+    );
+    assert_eq!(d["settings"]["general"]["exportPath"], "~/out.txt");
 }

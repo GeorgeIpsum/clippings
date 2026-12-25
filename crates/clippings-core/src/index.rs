@@ -135,6 +135,11 @@ impl Index {
         self.disk.iter().map(|(p, t)| (p.as_path(), t.as_slice()))
     }
 
+    /// Files on disk that have todos, and the todos in them.
+    pub fn disk_counts(&self) -> (usize, usize) {
+        (self.disk.len(), self.disk.values().map(Vec::len).sum())
+    }
+
     pub fn set_buffer(&mut self, entry: BufferEntry) {
         self.buffers.insert(entry.uri.clone(), entry);
     }

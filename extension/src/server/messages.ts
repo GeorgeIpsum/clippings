@@ -12,6 +12,7 @@ import {
   type FindResult,
   type NavigateParams,
   type NavigateResult,
+  type ScanDiagnosticsResult,
   type ScanProgressParams,
   type Settings,
   type StatusParams,
@@ -27,6 +28,9 @@ export const Children = new RequestType<ChildrenParams, ChildrenResult, void>(Me
 export const Find = new RequestType<FindParams, FindResult, void>(Method.find);
 export const Navigate = new RequestType<NavigateParams, NavigateResult, void>(Method.navigate);
 export const Export = new RequestType<Record<string, never>, ExportResult, void>(Method.export);
+export const ScanDiagnostics = new RequestType<Record<string, never>, ScanDiagnosticsResult, void>(
+  Method.scanDiagnostics,
+);
 export const TreeChanged = new NotificationType<TreeChangedParams>(Method.treeChanged);
 export const Styles = new NotificationType<StylesParams>(Method.styles);
 export const Decorations = new NotificationType<DecorationsParams>(Method.decorations);

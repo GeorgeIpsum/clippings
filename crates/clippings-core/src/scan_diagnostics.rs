@@ -2,6 +2,7 @@
 //! section 2.4): scan records, the bounded error log and the replacement of
 //! the home directory. Pure; the server fills it in.
 
+use crate::settings::Settings;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -96,6 +97,95 @@ pub struct ScanRecord {
     pub todos: u64,
     pub files_skipped: u64,
     pub error_count: u64,
+}
+
+/// The server's part of the snapshot, the answer to
+/// `clippings/scanDiagnostics`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanDiagnostics {
+    pub version: String,
+    pub protocol_version: u32,
+    pub instance: String,
+    pub pid: u32,
+    pub os: String,
+    pub arch: String,
+    pub threads: usize,
+    pub uptime_ms: u64,
+    pub roots: RootsInfo,
+    pub watcher: WatcherInfo,
+    /// What the server runs on, which is not always what the client sent.
+    pub settings: Settings,
+    pub state: StateInfo,
+    pub index: IndexCounts,
+    pub scan: Scans,
+    pub timings: Timings,
+    /// Oldest first.
+    pub errors: Vec<ErrorEntry>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RootsInfo {
+    pub workspace_folders: Vec<String>,
+    pub tree_roots: Vec<String>,
+    pub scan_roots: Vec<String>,
+    pub walked_roots: Vec<String>,
+    pub from_root_folder: bool,
+}
+
+/// Who watches the walked roots for file changes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WatcherKind {
+    /// The editor, through a dynamic registration.
+    Client,
+    /// The server's own fallback.
+    Notify,
+    None,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WatcherInfo {
+    pub kind: WatcherKind,
+    pub registered: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StateInfo {
+    pub scanning: bool,
+    pub interrupted: bool,
+    pub needs_scan: bool,
+    pub error: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexCounts {
+    /// Files on disk that have todos.
+    pub disk_files: usize,
+    pub disk_todos: usize,
+    pub open_documents: usize,
+    pub admitted_documents: usize,
+    pub visible_todos: usize,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Scans {
+    pub current: Option<ScanRecord>,
+    pub last: Option<ScanRecord>,
+    pub completed_scans: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Timings {
+    pub last_view_build_ms: Option<u64>,
+    pub last_walk_ms: Option<u64>,
 }
 
 /// `2026-12-25T10:15:30Z`: UTC, whole seconds.

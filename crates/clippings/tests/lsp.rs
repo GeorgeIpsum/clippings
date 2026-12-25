@@ -65,6 +65,24 @@ fn lsp_over_stdio_initializes_scans_and_shuts_down() {
     };
     assert_eq!(nodes["nodes"].as_array().unwrap().len(), 1);
 
+    send(
+        Request::new(
+            RequestId::from(4),
+            "clippings/scanDiagnostics".into(),
+            json!({}),
+        )
+        .into(),
+    );
+    let d = loop {
+        if let Some(Message::Response(r)) = Message::read(&mut stdout).unwrap() {
+            assert_eq!(r.id, RequestId::from(4));
+            break r.response_result.unwrap();
+        }
+    };
+    assert_eq!(d["protocolVersion"], clippings_core::PROTOCOL_VERSION);
+    assert_eq!(d["scan"]["last"]["outcome"], "completed");
+    assert_eq!(d["roots"]["walkedRoots"].as_array().unwrap().len(), 1);
+
     send(Request::new(RequestId::from(3), "shutdown".into(), Value::Null).into());
     let deadline = Instant::now() + Duration::from_secs(10);
     loop {

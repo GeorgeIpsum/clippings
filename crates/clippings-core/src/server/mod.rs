@@ -21,7 +21,8 @@ use crate::progress::{display_path, ScanProgress};
 use crate::protocol::{self as p, method, FileEvent, InitializeParams, StatusParams};
 use crate::roots::{resolve_roots, walked_roots, Roots};
 use crate::scan_diagnostics::{
-    timestamp, ErrorEntry, ErrorLog, ErrorSource, ScanOutcome, ScanRecord, ScanTrigger,
+    redact_home, timestamp, ErrorEntry, ErrorLog, ErrorSource, IndexCounts, RootsInfo, ScanOutcome,
+    ScanRecord, ScanTrigger, Scans, StateInfo, Timings, WatcherInfo, WatcherKind,
 };
 use crate::scanner::{scan_file, scan_text};
 use crate::settings::{ProblemsScope, ScanProgressMode, Settings, StatusBarMode};
@@ -177,6 +178,9 @@ pub struct Server {
     completed_scans: u64,
     errors: ErrorLog,
     last_walk_ms: Option<u64>,
+    last_view_build_ms: Option<u64>,
+    /// When `start` ran.
+    started: Option<Instant>,
     /// What `send_status` last recorded as configuration errors.
     noted: Vec<String>,
 }
@@ -308,6 +312,8 @@ impl Server {
             completed_scans: 0,
             errors: ErrorLog::default(),
             last_walk_ms: None,
+            last_view_build_ms: None,
+            started: None,
             noted: Vec::new(),
         };
         s.rebuild_scan_state();
@@ -343,6 +349,7 @@ impl Server {
     /// out before the first styles reset: a client discards its style
     /// generation when it sees a new instance, so the reset must follow it.
     pub fn start(&mut self, now: Instant) {
+        self.started = Some(now);
         self.update_watchers();
         if self.settings.tree.scan_at_startup {
             self.full_rescan(ScanTrigger::Startup, now);
@@ -843,6 +850,7 @@ impl Server {
             active_uri: active.as_deref(),
         };
         let files = self.index.effective(&ctx);
+        let started = Instant::now();
         let built = catch_unwind(AssertUnwindSafe(|| {
             View::build(&self.settings, &files, &self.roots.tree_roots)
         }));
@@ -851,6 +859,7 @@ impl Server {
             return;
         };
         let refresh = delta(&self.view, &new, std::mem::take(&mut self.whole_tree));
+        self.last_view_build_ms = Some(millis(started.elapsed()));
         self.view = new;
         if !refresh.is_empty() {
             self.send_notification(method::TREE_CHANGED, p::TreeChangedParams { refresh });
@@ -858,9 +867,13 @@ impl Server {
         self.send_status();
     }
 
-    fn send_status(&mut self) {
-        let active_path = self.active_uri.as_deref().and_then(uri_to_path);
-        let summary = summarize(&self.view, &self.settings, active_path.as_deref());
+    /// The error the status and the scan diagnostics show.
+    fn shown_error(&self) -> Option<String> {
+        self.error.clone().or_else(|| self.walk_error.clone())
+    }
+
+    /// The warnings the status and the scan diagnostics show.
+    fn warnings(&self) -> Vec<String> {
         let mut warnings = colour_warnings(&self.settings);
         warnings.extend(severity_warnings(&self.settings));
         if self.problems_capped {
@@ -878,6 +891,13 @@ impl Server {
         if !bad.is_empty() {
             warnings.push(format!("Unexpected placeholders ({})", bad.join(",")));
         }
+        warnings
+    }
+
+    fn send_status(&mut self) {
+        let active_path = self.active_uri.as_deref().and_then(uri_to_path);
+        let summary = summarize(&self.view, &self.settings, active_path.as_deref());
+        let warnings = self.warnings();
         // The walk's error is recorded when the walk ends, not here.
         let current: Vec<String> = self.error.iter().chain(&warnings).cloned().collect();
         let noted = std::mem::replace(&mut self.noted, current.clone());
@@ -889,7 +909,7 @@ impl Server {
             scanning: self.scanning,
             interrupted: self.interrupted,
             needs_scan: self.needs_scan,
-            error: self.error.clone().or_else(|| self.walk_error.clone()),
+            error: self.shown_error(),
             warnings,
             status_bar: summary.status_bar,
             badge: summary.badge,
@@ -1324,7 +1344,82 @@ impl Server {
         }
     }
 
-    pub fn handle_request(&mut self, r: Request) -> Response {
+    /// A snapshot of the scan state, from what the scheduler already holds:
+    /// it reads no file and waits for nothing.
+    fn scan_diagnostics(&self, now: Instant) -> p::ScanDiagnosticsResult {
+        let paths = |ps: &[PathBuf]| -> Vec<String> {
+            ps.iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect()
+        };
+        let watcher = if self.dynamic_watchers {
+            WatcherInfo {
+                kind: WatcherKind::Client,
+                registered: self.registered,
+            }
+        } else if self.notify.is_some() {
+            WatcherInfo {
+                kind: WatcherKind::Notify,
+                registered: true,
+            }
+        } else {
+            WatcherInfo {
+                kind: WatcherKind::None,
+                registered: false,
+            }
+        };
+        let (disk_files, disk_todos) = self.index.disk_counts();
+        let (open_documents, admitted_documents) = self.docs.counts();
+        let visible = self.view.counts(&self.settings, |_| None, None);
+        p::ScanDiagnosticsResult {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            protocol_version: crate::PROTOCOL_VERSION,
+            instance: self.instance.clone(),
+            pid: std::process::id(),
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            // As the walker picks its thread count.
+            threads: std::thread::available_parallelism().map_or(4, |n| n.get()),
+            uptime_ms: self
+                .started
+                .map_or(0, |s| millis(now.saturating_duration_since(s))),
+            roots: RootsInfo {
+                workspace_folders: paths(&self.folders),
+                tree_roots: paths(&self.roots.tree_roots),
+                scan_roots: paths(&self.roots.scan_roots),
+                walked_roots: paths(&self.walked),
+                from_root_folder: self.roots.from_root_folder,
+            },
+            watcher,
+            settings: self.settings.clone(),
+            state: StateInfo {
+                scanning: self.scanning,
+                interrupted: self.interrupted,
+                needs_scan: self.needs_scan,
+                error: self.shown_error(),
+                warnings: self.warnings(),
+            },
+            index: IndexCounts {
+                disk_files,
+                disk_todos,
+                open_documents,
+                admitted_documents,
+                visible_todos: visible.iter().map(|(_, n)| n).sum(),
+            },
+            scan: Scans {
+                current: self.current_record(now),
+                last: self.last_scan.clone(),
+                completed_scans: self.completed_scans,
+            },
+            timings: Timings {
+                last_view_build_ms: self.last_view_build_ms,
+                last_walk_ms: self.last_walk_ms,
+            },
+            errors: self.errors.entries(),
+        }
+    }
+
+    pub fn handle_request(&mut self, r: Request, now: Instant) -> Response {
         let id = r.id.clone();
         let ok = |v: serde_json::Value| Response::new_ok(id.clone(), v);
         let bad = |m: &str| {
@@ -1377,6 +1472,12 @@ impl Server {
                 );
                 let content = export_content(&self.view, self.settings.view().tags_only, &path);
                 ok(serde_json::to_value(p::ExportResult { path, content }).unwrap())
+            }
+            method::SCAN_DIAGNOSTICS => {
+                let home = (self.env)("HOME").or_else(|| (self.env)("USERPROFILE"));
+                let mut v = serde_json::to_value(self.scan_diagnostics(now)).unwrap();
+                redact_home(&mut v, home.as_deref());
+                ok(v)
             }
             _ => Response::new_err(
                 id.clone(),

@@ -23,6 +23,7 @@ pub mod method {
     pub const DECORATIONS: &str = "clippings/decorations";
     pub const STATUS: &str = "clippings/status";
     pub const SCAN_PROGRESS: &str = "clippings/scanProgress";
+    pub const SCAN_DIAGNOSTICS: &str = "clippings/scanDiagnostics";
     pub const DID_OPEN: &str = "textDocument/didOpen";
     pub const DID_CHANGE: &str = "textDocument/didChange";
     pub const DID_CLOSE: &str = "textDocument/didClose";
@@ -262,6 +263,9 @@ pub struct ScanProgressParams {
     pub current_file: Option<String>,
     pub elapsed_ms: u64,
 }
+
+/// Every home directory in it is already replaced with `~`.
+pub type ScanDiagnosticsResult = crate::scan_diagnostics::ScanDiagnostics;
 
 #[cfg(test)]
 mod tests {

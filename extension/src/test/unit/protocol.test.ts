@@ -10,6 +10,9 @@ import {
   type ChildrenResult,
   type DecorationsParams,
   type DecorationStyle,
+  type ScanDiagnosticsResult,
+  type ScanProgressParams,
+  type ScanRecord,
   type StatusParams,
   type StylesParams,
   type ViewNode,
@@ -32,6 +35,18 @@ const styleFields = {
 } satisfies Record<keyof DecorationStyle, 1>;
 const stylesFields = { generation: 1, reset: 1, styles: 1 } satisfies Record<keyof StylesParams, 1>;
 const decorationsFields = { uri: 1, version: 1, generation: 1, ranges: 1 } satisfies Record<keyof DecorationsParams, 1>;
+const scanDiagnosticsFields = {
+  version: 1, protocolVersion: 1, instance: 1, pid: 1, os: 1, arch: 1, threads: 1, uptimeMs: 1, roots: 1, watcher: 1,
+  settings: 1, state: 1, index: 1, scan: 1, timings: 1, errors: 1,
+} satisfies Record<keyof ScanDiagnosticsResult, 1>;
+const scanRecordFields = {
+  generation: 1, trigger: 1, startedAt: 1, durationMs: 1, outcome: 1, filesScanned: 1, filesWithTodos: 1, todos: 1,
+  filesSkipped: 1, errorCount: 1,
+} satisfies Record<keyof ScanRecord, 1>;
+// Checked by the compiler only: a fixture scan is too short to send progress.
+const scanProgressFields = {
+  generation: 1, filesScanned: 1, filesWithTodos: 1, currentFile: 1, elapsedMs: 1,
+} satisfies Record<keyof ScanProgressParams, 1>;
 
 function keys(value: unknown): string[] {
   return Object.keys(value as object).sort();
@@ -104,6 +119,21 @@ describe('protocol mirror against the real server', function () {
       params.diagnostics.map((d) => [d['code'], d['severity'], d['message'], d['source']]),
       [['TODO', 2, 'first', 'Clippings'], ['FIXME', 3, 'second', 'Clippings']],
     );
+  });
+
+  it('scan diagnostics carry exactly the ScanDiagnosticsResult fields', async () => {
+    const d = (await server.request(Method.scanDiagnostics, {})) as ScanDiagnosticsResult;
+    assert.deepEqual(keys(d), keys(scanDiagnosticsFields));
+    assert.ok(d.scan.last, 'a finished scan');
+    assert.deepEqual(keys(d.scan.last), keys(scanRecordFields));
+    assert.deepEqual(keys(d.scan), ['completedScans', 'current', 'last']);
+    assert.deepEqual(keys(d.roots), ['fromRootFolder', 'scanRoots', 'treeRoots', 'walkedRoots', 'workspaceFolders']);
+    assert.deepEqual(keys(d.index), ['admittedDocuments', 'diskFiles', 'diskTodos', 'openDocuments', 'visibleTodos']);
+    assert.deepEqual(keys(d.state), ['error', 'interrupted', 'needsScan', 'scanning', 'warnings']);
+    assert.deepEqual(keys(d.watcher), ['kind', 'registered']);
+    assert.deepEqual(keys(d.timings), ['lastViewBuildMs', 'lastWalkMs']);
+    assert.equal(d.protocolVersion, PROTOCOL_VERSION);
+    assert.equal(keys(scanProgressFields).length, 5);
   });
 
   it('styles and decorations carry their fields and tagged colours', async () => {
