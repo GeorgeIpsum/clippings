@@ -30,7 +30,7 @@ fn lsp_over_stdio_initializes_scans_and_shuts_down() {
     send(Request::new(RequestId::from(1), "initialize".into(), json!({
         "workspaceFolders": [{ "uri": uri, "name": "w" }],
         "capabilities": {},
-        "initializationOptions": { "protocolVersion": 1, "settings": { "tree": { "showCurrentScanMode": false } } }
+        "initializationOptions": { "protocolVersion": 2, "settings": { "tree": { "showCurrentScanMode": false } } }
     })).into());
     let init = Message::read(&mut stdout).unwrap().unwrap();
     assert!(
@@ -215,7 +215,7 @@ fn lsp_stderr(level: &str) -> String {
             json!({
                 "workspaceFolders": [{ "uri": uri, "name": "w" }],
                 "capabilities": {},
-                "initializationOptions": { "protocolVersion": 1, "settings": {} }
+                "initializationOptions": { "protocolVersion": 2, "settings": {} }
             }),
         )
         .into(),

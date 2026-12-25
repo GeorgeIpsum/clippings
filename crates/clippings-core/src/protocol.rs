@@ -235,12 +235,12 @@ mod tests {
         let p: InitializeParams = serde_json::from_str(
             r#"{"processId":1,"workspaceFolders":[{"uri":"file:///w","name":"w"}],
                 "capabilities":{"workspace":{"didChangeWatchedFiles":{"dynamicRegistration":true}}},
-                "initializationOptions":{"protocolVersion":1,"settings":{"general":{"tags":["TODO"]}}}}"#,
+                "initializationOptions":{"protocolVersion":2,"settings":{"general":{"tags":["TODO"]}}}}"#,
         )
         .unwrap();
         assert!(p.dynamic_watchers());
         let o = p.initialization_options.unwrap();
-        assert_eq!(o.protocol_version, 1);
+        assert_eq!(o.protocol_version, 2);
         assert_eq!(o.settings.general.tags, vec!["TODO"]);
     }
 

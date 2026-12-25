@@ -10,6 +10,8 @@ use std::path::PathBuf;
 pub struct Document {
     pub uri: String,
     pub path: Option<PathBuf>,
+    /// The editor's language id for the document, as `didOpen` gave it.
+    pub language_id: String,
     pub version: i32,
     pub text: String,
     /// The last scan of this buffer, used for decorations.

@@ -3,7 +3,7 @@
 // status.rs, view/render.rs, navigate.rs). Field names follow the serde
 // attributes on the Rust side. Keep the two files in step.
 
-export const PROTOCOL_VERSION = 1;
+export const PROTOCOL_VERSION = 2;
 
 export const Method = {
   configure: 'clippings/configure',

@@ -89,7 +89,7 @@ describe('server candidates', () => {
 });
 
 describe('server resolution', () => {
-  const info = { version: '1.0.0', target: 't', protocolVersion: 1 };
+  const info = { version: '1.0.0', target: 't', protocolVersion: 2 };
 
   it('returns the first candidate that passes the probe', async () => {
     const probed: string[] = [];
@@ -169,7 +169,7 @@ describe('probe', function () {
 
   it('accepts the locally built server', async () => {
     const info = await probe(serverPath());
-    assert.equal(info.protocolVersion, 1);
+    assert.equal(info.protocolVersion, 2);
     assert.match(info.version, /^\d+\.\d+\.\d+/);
   });
 
@@ -181,7 +181,7 @@ describe('probe', function () {
     await assert.rejects(probe(script('shape', 'echo \'{"version":1}\'')), /unexpected JSON/);
     await assert.rejects(
       probe(script('old', 'echo \'{"version":"0.0.1","target":"x","protocolVersion":0}\'')),
-      /protocol version 0, but this extension needs 1/,
+      /protocol version 0, but this extension needs 2/,
     );
     await assert.rejects(probe(script('hang', 'exec sleep 5'), 300), /timed out after 0.3 s/);
   });

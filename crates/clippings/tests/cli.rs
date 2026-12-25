@@ -9,7 +9,7 @@ fn probe_prints_versions() {
     let out = bin().arg("probe").output().unwrap();
     assert!(out.status.success());
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["protocolVersion"], 1);
+    assert_eq!(v["protocolVersion"], 2);
     assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
 }
 

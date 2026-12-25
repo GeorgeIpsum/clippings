@@ -389,6 +389,7 @@ fn main() {
         docs.insert(Document {
             uri,
             path: Some(path.clone()),
+            language_id: String::new(),
             version: i as i32,
             text,
             todos,

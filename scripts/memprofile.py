@@ -315,7 +315,7 @@ def start_server(root: Path, hidden: bool, binary: Optional[Path] = None,
                 "capabilities": {
                     "workspace": {"didChangeWatchedFiles": {"dynamicRegistration": True}}
                 },
-                "initializationOptions": {"protocolVersion": 1, "settings": settings},
+                "initializationOptions": {"protocolVersion": 2, "settings": settings},
             },
         }
     )

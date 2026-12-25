@@ -34,4 +34,4 @@ pub mod walker;
 pub use error::CoreError;
 
 /// Version of the client-server protocol, checked at `initialize` and by `clippings probe`.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
