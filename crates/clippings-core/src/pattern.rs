@@ -10,20 +10,46 @@ use std::sync::OnceLock;
 
 pub const TAGS_TOKEN: &str = "($TAGS)";
 
+/// Whether `c` is a word character as the regex engines see it (Unicode `\w`).
+fn is_word(c: char) -> bool {
+    regex_syntax::try_is_word_character(c).unwrap_or(false)
+}
+
 /// Tags escaped and joined with `|`, longest first, ties in configured order.
-pub fn tag_alternation(tags: &[String]) -> String {
+/// A tag for which `whole_word` holds gets `\b` on each side where the tag
+/// itself starts or ends with a word character.
+pub fn tag_alternation(tags: &[String], whole_word: impl Fn(&str) -> bool) -> String {
     let mut sorted: Vec<&String> = tags.iter().collect();
     sorted.sort_by_key(|t| std::cmp::Reverse(t.chars().count()));
     sorted
         .iter()
-        .map(|t| regex::escape(t))
+        .map(|t| {
+            let escaped = regex::escape(t);
+            if !whole_word(t) {
+                return escaped;
+            }
+            let lead = if t.chars().next().is_some_and(is_word) {
+                r"\b"
+            } else {
+                ""
+            };
+            let trail = if t.chars().next_back().is_some_and(is_word) {
+                r"\b"
+            } else {
+                ""
+            };
+            format!("{lead}{escaped}{trail}")
+        })
         .collect::<Vec<_>>()
         .join("|")
 }
 
 /// Replaces the literal token `($TAGS)` with `(<alternation>)`.
-pub fn expand_tags(source: &str, tags: &[String]) -> String {
-    source.replace(TAGS_TOKEN, &format!("({})", tag_alternation(tags)))
+pub fn expand_tags(source: &str, tags: &[String], whole_word: impl Fn(&str) -> bool) -> String {
+    source.replace(
+        TAGS_TOKEN,
+        &format!("({})", tag_alternation(tags, whole_word)),
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -265,7 +291,8 @@ pub fn flag_prefix(cfg: &CoreConfig) -> String {
 
 pub fn build(cfg: &CoreConfig) -> Result<ScanPattern, CoreError> {
     let tags = cfg.effective_tags();
-    let source = expand_tags(&cfg.regex, &tags);
+    let whole_word = |t: &str| cfg.whole_word_for(t);
+    let source = expand_tags(&cfg.regex, &tags, whole_word);
     let mut multi_line = cfg.regex.contains(r"\n") || cfg.enable_multi_line;
 
     let (matcher, engine) = if uses_unsupported_feature(&source) {
@@ -291,7 +318,7 @@ pub fn build(cfg: &CoreConfig) -> Result<ScanPattern, CoreError> {
     let tag_re = cfg
         .regex
         .contains("$TAGS")
-        .then(|| regex::Regex::new(&format!("{ci}(?:{})", tag_alternation(&tags))))
+        .then(|| regex::Regex::new(&format!("{ci}(?:{})", tag_alternation(&tags, whole_word))))
         .transpose()
         .map_err(|e| CoreError::InvalidRegex(format!("tags: {e}")))?;
     let sub_tag_re = (!cfg.sub_tag_regex.is_empty())
@@ -334,7 +361,87 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        assert_eq!(tag_alternation(&tags), r"TODOS|TODO|\[ \]|FIX");
+        assert_eq!(tag_alternation(&tags, |_| false), r"TODOS|TODO|\[ \]|FIX");
+    }
+
+    #[test]
+    fn whole_word_boundaries_follow_the_tag_shape() {
+        let tags = ["TODO".to_string(), "TODO:".to_string(), "[ ]".to_string()];
+        assert_eq!(tag_alternation(&tags, |_| true), r"\bTODO:|\bTODO\b|\[ \]");
+        assert_eq!(tag_alternation(&tags, |_| false), r"TODO:|TODO|\[ \]");
+        assert_eq!(
+            tag_alternation(&tags, |t| t == "TODO"),
+            r"TODO:|\bTODO\b|\[ \]"
+        );
+    }
+
+    #[test]
+    fn whole_word_stops_matches_inside_longer_words() {
+        let cfg = CoreConfig {
+            regex: r"($TAGS)".into(),
+            whole_word: true,
+            ..Default::default()
+        };
+        let p = build(&cfg).unwrap();
+        assert_eq!(
+            find_all(&p, "DEBUG BUGGY BUG TODOé TODO_x [ ]x"),
+            vec!["BUG", "[ ]"]
+        );
+        let off = build(&CoreConfig {
+            regex: r"($TAGS)".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(find_all(&off, "DEBUG BUGGY").len(), 2);
+    }
+
+    #[test]
+    fn per_tag_override_beats_the_global_switch() {
+        let mut cfg = CoreConfig {
+            whole_word: true,
+            ..Default::default()
+        };
+        cfg.whole_word_by_tag.insert("TODO".into(), false);
+        let t = crate::scanner::scan_text(&build(&cfg).unwrap(), b"// TODOS\n// BUGGY\n", "a.ts");
+        assert_eq!(t.len(), 1);
+        assert_eq!((t[0].tag.as_str(), t[0].after.as_str()), ("TODO", "S"));
+    }
+
+    #[test]
+    fn whole_word_works_on_every_engine() {
+        let grep = CoreConfig {
+            regex: r"($TAGS)".into(),
+            whole_word: true,
+            ..Default::default()
+        };
+        let fancy = CoreConfig {
+            regex: r"(?<!x)($TAGS)".into(),
+            ..grep.clone()
+        };
+        for cfg in [grep, fancy] {
+            let p = build(&cfg).unwrap();
+            assert_eq!(find_all(&p, "DEBUG BUG"), vec!["BUG"], "{:?}", p.engine);
+            // The extraction regex and the capture-group regex use the same alternation.
+            assert_eq!(
+                p.tag_re
+                    .as_ref()
+                    .unwrap()
+                    .find("BUGGY BUG")
+                    .unwrap()
+                    .start(),
+                6
+            );
+            assert!(p.capture_regex().unwrap().groups_at(b"BUGGY", 0).is_none());
+        }
+        assert_eq!(
+            build(&CoreConfig {
+                regex: r"(?<!x)($TAGS)".into(),
+                ..Default::default()
+            })
+            .unwrap()
+            .engine,
+            Engine::Fancy
+        );
     }
 
     #[test]
