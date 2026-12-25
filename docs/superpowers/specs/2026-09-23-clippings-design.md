@@ -22,6 +22,7 @@ The Rust core runs as a separate process spawned by the extension over stdio. It
 - An on-disk persisted index.
 - New features from todo-tree's issue tracker, such as git-diff-scoped views. Clippings adds exactly two features over todo-tree: the built-in never-index list (section 5.3) and file watching (section 5.10).
 - Language-overridable `regex.regex`. todo-tree declares it but never honours it.
+- The rule above, "no new features beyond todo-tree", was lifted by the owner on 2026-12-25 for an epic of seven feature groups; `docs/superpowers/plans/2026-12-25-epic-roadmap.md` lists them, their order and their open decisions. The other non-goals in this list still stand.
 
 ## 2. Background and evidence
 
