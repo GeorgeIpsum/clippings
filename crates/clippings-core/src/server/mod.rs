@@ -411,8 +411,9 @@ impl Server {
             self.notify = match watcher {
                 Ok(w) => Some(w),
                 Err(e) => {
-                    let message = format!("file watcher could not start: {e}");
-                    self.log_error(ErrorSource::Watcher, None, message);
+                    let (path, message) = watch::watch_issue(e);
+                    let message = format!("file watcher could not start: {message}");
+                    self.log_error(ErrorSource::Watcher, path.as_deref(), message);
                     None
                 }
             };

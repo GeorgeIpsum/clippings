@@ -2419,6 +2419,19 @@ fn configuration_and_watcher_errors_are_logged_once() {
     assert_eq!(logged[0].path, None);
     assert!(logged[0].message.contains("(unclosed"), "{logged:?}");
 
+    // A warning is recorded when it first appears, as an error is.
+    let unreadable = json!({ "general": { "statusBar": 5 } });
+    for settings in [unreadable.clone(), unreadable] {
+        s.handle_notification(notification(method::CONFIGURE, settings), now);
+    }
+    let logged = from(&s, ErrorSource::Configuration);
+    assert_eq!(logged.len(), 2, "{logged:?}");
+    let warning = &logged[1].message;
+    assert!(
+        warning.starts_with("Invalid configuration, keeping the previous one"),
+        "{warning}"
+    );
+
     s.handle_work(Work::Files(None), now);
     assert_eq!(from(&s, ErrorSource::Watcher).len(), 1);
 
@@ -2429,10 +2442,15 @@ fn configuration_and_watcher_errors_are_logged_once() {
     assert_eq!(from(&s, ErrorSource::Watcher).len(), 1);
 
     // A watcher that cannot start: its root does not exist.
-    let (mut s, _rx) = server(&root.join("gone"), json!({}), Arc::new(NativeFs));
+    let gone = root.join("gone");
+    let (mut s, _rx) = server(&gone, json!({}), Arc::new(NativeFs));
     s.update_watchers();
     assert!(s.notify.is_none());
-    assert_eq!(from(&s, ErrorSource::Watcher).len(), 1);
+    let logged = from(&s, ErrorSource::Watcher);
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    let gone = gone.to_string_lossy();
+    assert_eq!(logged[0].path.as_deref(), Some(&*gone));
+    assert!(!logged[0].message.contains(&*gone), "{logged:?}");
 }
 
 #[test]

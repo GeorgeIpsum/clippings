@@ -123,10 +123,29 @@ impl NotifyWatcher {
     ) -> notify::Result<Self> {
         let mut watcher = notify::recommended_watcher(move |res| dispatch(res, &on_events))?;
         for r in roots {
-            watcher.watch(r, RecursiveMode::Recursive)?;
+            // Not every backend names the path that failed.
+            watcher.watch(r, RecursiveMode::Recursive).map_err(|e| {
+                if e.paths.is_empty() {
+                    e.add_path(r.clone())
+                } else {
+                    e
+                }
+            })?;
         }
         Ok(Self { _watcher: watcher })
     }
+}
+
+/// The path of a watcher error and its text without that path. The Windows
+/// backend also puts the path in the text in `Debug` form; its doubled
+/// backslashes are undone so that home replacement recognises it.
+pub fn watch_issue(e: notify::Error) -> (Option<PathBuf>, String) {
+    let path = e.paths.first().cloned();
+    let mut message = e.set_paths(Vec::new()).to_string();
+    if let Some(p) = &path {
+        message = message.replace(&format!("{p:?}"), &p.to_string_lossy());
+    }
+    (path, message)
 }
 
 #[cfg(test)]
@@ -144,6 +163,24 @@ mod tests {
             v["registrations"][0]["method"],
             "workspace/didChangeWatchedFiles"
         );
+    }
+
+    #[test]
+    fn watch_issue_separates_the_path_and_keeps_no_escaped_copy() {
+        let path = PathBuf::from(r"C:\Users\g\src");
+        let e = notify::Error::path_not_found().add_path(path.clone());
+        let flattened = notify::Error::generic(&format!("Error in watcher: {e:?}"));
+        let (p, message) = watch_issue(e);
+        assert_eq!(p.as_ref(), Some(&path));
+        assert!(!message.contains("Users"), "{message}");
+
+        let (p, message) = watch_issue(flattened.add_path(path.clone()));
+        assert_eq!(p, Some(path));
+        assert!(message.contains(r"C:\Users\g\src"), "{message}");
+        assert!(!message.contains(r"\\"), "{message}");
+
+        let (p, message) = watch_issue(notify::Error::generic("no path"));
+        assert_eq!((p, message.as_str()), (None, "no path"));
     }
 
     #[test]
