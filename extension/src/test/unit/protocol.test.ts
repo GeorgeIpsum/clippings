@@ -122,6 +122,8 @@ describe('protocol mirror against the real server', function () {
   });
 
   it('scan diagnostics carry exactly the ScanDiagnosticsResult fields', async () => {
+    // The first tree change can go out before the startup walk ends.
+    await server.waitFor((m) => m.method === Method.status && !(m.params as StatusParams).scanning);
     const d = (await server.request(Method.scanDiagnostics, {})) as ScanDiagnosticsResult;
     assert.deepEqual(keys(d), keys(scanDiagnosticsFields));
     assert.ok(d.scan.last, 'a finished scan');
