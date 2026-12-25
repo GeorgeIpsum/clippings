@@ -120,6 +120,13 @@ describe('problems', () => {
     await vscode.window.showTextDocument(app);
     await listed('the todos of app.ts', app, 3);
 
+    // Narrowing the scope clears the unopened file and keeps the open one. A
+    // wait on a change, because the workspace pass runs after a delay: checking
+    // for absence right after a switch passes whatever the pass does.
+    await setSetting('general.problems', 'open files');
+    await listed('unopened.rs cleared by the open files scope', unopened, 0);
+    assert.equal(mine(app).length, 3, 'the open file keeps its entries');
+
     await setSetting('general.problems', undefined);
     await waitFor('no diagnostics', () => mine(app).length === 0 && mine(unopened).length === 0, [
       vscode.languages.onDidChangeDiagnostics,
