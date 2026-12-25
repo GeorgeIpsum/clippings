@@ -22,6 +22,7 @@ pub mod method {
     pub const STYLES: &str = "clippings/styles";
     pub const DECORATIONS: &str = "clippings/decorations";
     pub const STATUS: &str = "clippings/status";
+    pub const SCAN_PROGRESS: &str = "clippings/scanProgress";
     pub const DID_OPEN: &str = "textDocument/didOpen";
     pub const DID_CHANGE: &str = "textDocument/didChange";
     pub const DID_CLOSE: &str = "textDocument/didClose";
@@ -248,6 +249,20 @@ pub struct StatusParams {
     pub is_empty: bool,
 }
 
+/// How far the running full scan has come. Never sent after the status that
+/// ends it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScanProgressParams {
+    /// Rises when a new scan replaces the old one and the counts restart.
+    pub generation: u64,
+    pub files_scanned: u64,
+    pub files_with_todos: u64,
+    /// For display: relative to the deepest walked root, not a URI.
+    pub current_file: Option<String>,
+    pub elapsed_ms: u64,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,6 +336,25 @@ mod tests {
         assert_eq!(
             method::PUBLISH_DIAGNOSTICS,
             "textDocument/publishDiagnostics"
+        );
+    }
+
+    #[test]
+    fn scan_progress_is_camel_case() {
+        let v = serde_json::to_value(ScanProgressParams {
+            generation: 4,
+            files_scanned: 12,
+            files_with_todos: 3,
+            current_file: None,
+            elapsed_ms: 100,
+        })
+        .unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "generation": 4, "filesScanned": 12, "filesWithTodos": 3,
+                "currentFile": null, "elapsedMs": 100
+            })
         );
     }
 }

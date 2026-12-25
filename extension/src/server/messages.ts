@@ -12,6 +12,7 @@ import {
   type FindResult,
   type NavigateParams,
   type NavigateResult,
+  type ScanProgressParams,
   type Settings,
   type StatusParams,
   type StylesParams,
@@ -30,3 +31,4 @@ export const TreeChanged = new NotificationType<TreeChangedParams>(Method.treeCh
 export const Styles = new NotificationType<StylesParams>(Method.styles);
 export const Decorations = new NotificationType<DecorationsParams>(Method.decorations);
 export const Status = new NotificationType<StatusParams>(Method.status);
+export const ScanProgress = new NotificationType<ScanProgressParams>(Method.scanProgress);

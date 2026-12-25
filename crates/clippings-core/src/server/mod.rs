@@ -17,14 +17,14 @@ use crate::labels::unexpected_placeholder;
 use crate::navigate::navigate;
 use crate::pattern::{self, ScanPattern};
 use crate::problems::{cap_warning, diagnostics, fingerprint, severity_warnings, WORKSPACE_CAP};
-use crate::progress::ScanProgress;
+use crate::progress::{display_path, ScanProgress};
 use crate::protocol::{self as p, method, FileEvent, InitializeParams, StatusParams};
 use crate::roots::{resolve_roots, walked_roots, Roots};
 use crate::scan_diagnostics::{
     timestamp, ErrorEntry, ErrorLog, ErrorSource, ScanOutcome, ScanRecord, ScanTrigger,
 };
 use crate::scanner::{scan_file, scan_text};
-use crate::settings::{ProblemsScope, Settings, StatusBarMode};
+use crate::settings::{ProblemsScope, ScanProgressMode, Settings, StatusBarMode};
 use crate::status::summarize;
 use crate::styles::{colour_warnings, Resolver};
 use crate::uri::{file_uri, percent_decode, scheme, uri_to_path};
@@ -49,6 +49,8 @@ pub const VIEW_DELAY: Duration = Duration::from_millis(50);
 pub const EVENT_DELAY: Duration = Duration::from_millis(50);
 /// A buffer is rescanned for the tree after this long without edits.
 pub const BUFFER_DELAY: Duration = Duration::from_millis(150);
+/// A running full scan reports its progress at most this often.
+pub const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 pub type Env = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
@@ -165,6 +167,10 @@ pub struct Server {
     comment_aware_ignored: bool,
     /// Counters of the last full walk started.
     progress: Arc<ScanProgress>,
+    /// Set only while a full scan runs and the client shows its progress.
+    progress_due: Option<Instant>,
+    /// The count and file last sent for the current scan.
+    sent_progress: Option<(u64, Option<String>)>,
     /// `None` when no scan runs, or when it has no roots to walk.
     current_scan: Option<RunningScan>,
     last_scan: Option<ScanRecord>,
@@ -295,6 +301,8 @@ impl Server {
             syntax_warnings: Vec::new(),
             comment_aware_ignored: false,
             progress: Arc::new(ScanProgress::new()),
+            progress_due: None,
+            sent_progress: None,
             current_scan: None,
             last_scan: None,
             completed_scans: 0,
@@ -495,6 +503,7 @@ impl Server {
             started: now,
             started_at: timestamp(chrono::Utc::now()),
         });
+        self.arm_progress(now);
         let (generation, roots, core) = (
             self.scan_generation,
             self.walked.clone(),
@@ -522,6 +531,44 @@ impl Server {
             });
         });
         self.send_status();
+    }
+
+    /// Starts the progress timer afresh, or clears it when no scan is
+    /// recorded or the client shows no progress.
+    fn arm_progress(&mut self, now: Instant) {
+        self.sent_progress = None;
+        let shown = self.settings.general.show_scanning_progress != ScanProgressMode::None;
+        self.progress_due = (shown && self.current_scan.is_some())
+            .then(|| later(now, PROGRESS_INTERVAL))
+            .flatten();
+    }
+
+    /// Samples the running scan and sends what changed since the last sample.
+    fn send_progress(&mut self, now: Instant) {
+        let Some(scan) = &self.current_scan else {
+            return;
+        };
+        let counts = self.progress.counts();
+        let previous = self.sent_progress.as_ref();
+        // No file started since the last sample: the last one is still read.
+        let file = self
+            .progress
+            .take_current()
+            .map(|p| display_path(&p, &self.walked))
+            .or_else(|| previous.and_then(|(_, file)| file.clone()));
+        let sample = (counts.scanned, file);
+        if previous.unwrap_or(&(0, None)) == &sample {
+            return;
+        }
+        let params = p::ScanProgressParams {
+            generation: scan.generation,
+            files_scanned: counts.scanned,
+            files_with_todos: counts.with_todos,
+            current_file: sample.1.clone(),
+            elapsed_ms: millis(now.saturating_duration_since(scan.started)),
+        };
+        self.sent_progress = Some(sample);
+        self.send_notification(method::SCAN_PROGRESS, params);
     }
 
     fn reset_timers(&mut self, now: Instant) {
@@ -1151,6 +1198,9 @@ impl Server {
         if changes.status {
             self.send_status();
         }
+        if changes.progress {
+            self.arm_progress(now);
+        }
     }
 
     fn params<P: DeserializeOwned>(value: serde_json::Value) -> Option<P> {
@@ -1348,6 +1398,7 @@ impl Server {
                     return;
                 }
                 self.scanning = false;
+                self.progress_due = None;
                 if self.current_scan.is_some() {
                     self.last_walk_ms = Some(millis(elapsed));
                 }
@@ -1424,6 +1475,7 @@ impl Server {
             self.events_due,
             self.git_due,
             self.periodic_due,
+            self.progress_due,
         ]
         .into_iter()
         .flatten()
@@ -1483,6 +1535,10 @@ impl Server {
         if self.problems_due.is_some_and(|d| d <= now) {
             self.problems_due = None;
             self.sync_problems(now);
+        }
+        if self.progress_due.is_some_and(|d| d <= now) {
+            self.progress_due = later(now, PROGRESS_INTERVAL);
+            self.send_progress(now);
         }
     }
 

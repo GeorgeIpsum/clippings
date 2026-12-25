@@ -18,6 +18,7 @@ export const Method = {
   styles: 'clippings/styles',
   decorations: 'clippings/decorations',
   status: 'clippings/status',
+  scanProgress: 'clippings/scanProgress',
 } as const;
 
 // ---- position.rs ----
@@ -346,4 +347,15 @@ export interface StatusParams {
   viewTitle: string;
   hasSubTags: boolean;
   isEmpty: boolean;
+}
+
+/** How far the running full scan has come. Never sent after the status that ends it. */
+export interface ScanProgressParams {
+  /** Rises when a new scan replaces the old one and the counts restart. */
+  generation: number;
+  filesScanned: number;
+  filesWithTodos: number;
+  /** For display: relative to the deepest walked root, not a URI. */
+  currentFile: string | null;
+  elapsedMs: number;
 }

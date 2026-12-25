@@ -2465,9 +2465,184 @@ fn without_walked_roots_no_scan_record_is_kept() {
     let now = Instant::now();
     s.start(now);
     assert!(s.current_scan.is_none(), "while the empty walk runs");
+    assert!(s.progress_due.is_none(), "nothing to report on");
     let w = next_walk(&s);
     s.handle_work(w, now);
     assert!(!s.scanning);
     assert!(s.current_scan.is_none() && s.last_scan.is_none());
     assert_eq!(s.completed_scans, 0);
+}
+
+const fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+/// The params of every progress message in `rx`, which is drained.
+fn progress_messages(rx: &Receiver<Message>) -> Vec<Value> {
+    rx.try_iter()
+        .filter_map(|m| match m {
+            Message::Notification(n) if n.method == method::SCAN_PROGRESS => Some(n.params),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A server whose full scan started at the returned instant and whose walk
+/// has ended without being applied: both files are counted, and nothing else
+/// touches the counters.
+fn scanning(root: &Path, settings: Value) -> (Server, Receiver<Message>, Instant, Work) {
+    let (mut s, rx) = server(root, settings, Arc::new(NativeFs));
+    let now = Instant::now();
+    s.full_rescan(ScanTrigger::Refresh, now);
+    let w = next_walk(&s);
+    (s, rx, now, w)
+}
+
+#[test]
+fn no_progress_before_100_ms() {
+    let (_t, root) = workspace();
+    let (mut s, rx, now, _w) = scanning(&root, json!({}));
+    assert_eq!(s.next_deadline(), Some(now + PROGRESS_INTERVAL));
+    s.tick(now + ms(99));
+    assert!(progress_messages(&rx).is_empty());
+}
+
+#[test]
+fn one_message_per_due_tick_and_none_when_unchanged() {
+    let (_t, root) = workspace();
+    let (mut s, rx, now, _w) = scanning(&root, json!({}));
+    s.tick(now + ms(100));
+    let m = progress_messages(&rx);
+    assert_eq!(m.len(), 1);
+    let file = m[0]["currentFile"].as_str().unwrap().to_string();
+    assert!(file == "b.ts" || file == "src/a.ts", "{file}");
+    assert_eq!(
+        m[0],
+        json!({
+            "generation": s.scan_generation, "filesScanned": 2, "filesWithTodos": 2,
+            "currentFile": file, "elapsedMs": 100
+        })
+    );
+    assert_eq!(s.next_deadline(), Some(now + ms(200)));
+
+    s.tick(now + ms(200));
+    assert!(progress_messages(&rx).is_empty(), "nothing changed");
+    assert_eq!(s.next_deadline(), Some(now + ms(300)), "but still sampling");
+
+    s.progress.file_scanned(0);
+    s.tick(now + ms(300));
+    let m = progress_messages(&rx);
+    assert_eq!(m.len(), 1);
+    assert_eq!(
+        (&m[0]["filesScanned"], &m[0]["elapsedMs"]),
+        (&json!(3), &json!(300))
+    );
+    assert_eq!(
+        m[0]["currentFile"],
+        json!(file),
+        "keeps the last known file"
+    );
+
+    s.progress.start_file(&root.join("c.ts"));
+    s.tick(now + ms(400));
+    let m = progress_messages(&rx);
+    assert_eq!(m.len(), 1, "a new file alone is a change");
+    assert_eq!(
+        (&m[0]["filesScanned"], &m[0]["currentFile"]),
+        (&json!(3), &json!("c.ts"))
+    );
+}
+
+#[test]
+fn none_mode_sends_nothing_and_arms_no_timer() {
+    let (_t, root) = workspace();
+    let none = json!({ "general": { "showScanningProgress": "none" } });
+    let (mut s, rx, now, _w) = scanning(&root, none);
+    assert_eq!(s.next_deadline(), None);
+    s.tick(now + ms(1000));
+    assert!(progress_messages(&rx).is_empty());
+}
+
+#[test]
+fn no_progress_after_the_final_status() {
+    let (_t, root) = workspace();
+    let (mut s, rx, now, w) = scanning(&root, json!({}));
+    s.tick(now + ms(100));
+    s.handle_work(w, now + ms(150));
+    assert_eq!(
+        s.next_deadline(),
+        Some(now + ms(150) + VIEW_DELAY),
+        "only the view timer is left"
+    );
+    s.tick(now + ms(1000));
+    // The first message is the status that says the scan started.
+    let sent: Vec<Notification> = rx
+        .try_iter()
+        .filter_map(|m| match m {
+            Message::Notification(n) => Some(n),
+            _ => None,
+        })
+        .collect();
+    let progress: Vec<usize> = (0..sent.len())
+        .filter(|&i| sent[i].method == method::SCAN_PROGRESS)
+        .collect();
+    let ended = sent
+        .iter()
+        .position(|n| n.method == method::STATUS && n.params["scanning"] == false)
+        .unwrap();
+    assert_eq!(progress.len(), 1);
+    assert!(progress[0] < ended);
+}
+
+#[test]
+fn the_mode_can_change_during_a_scan_without_a_rescan() {
+    let (_t, root) = workspace();
+    let mode = |m: &str| json!({ "general": { "showScanningProgress": m } });
+    let (mut s, rx, now, _w) = scanning(&root, mode("none"));
+    let generation = s.scan_generation;
+    s.handle_notification(notification(method::CONFIGURE, mode("all")), now + ms(10));
+    assert_eq!(s.next_deadline(), Some(now + ms(110)));
+    assert_eq!(s.scan_generation, generation, "never starts a rescan");
+    s.tick(now + ms(110));
+    assert_eq!(progress_messages(&rx).len(), 1);
+    s.handle_notification(notification(method::CONFIGURE, mode("none")), now + ms(120));
+    assert_eq!(s.next_deadline(), None);
+    assert_eq!(s.scan_generation, generation);
+}
+
+#[test]
+fn an_idle_server_has_no_progress_timer() {
+    let (_t, root) = workspace();
+    let mode = |m: &str| json!({ "general": { "showScanningProgress": m } });
+    let (mut s, _rx) = server(&root, json!({}), Arc::new(NativeFs));
+    let now = Instant::now();
+    assert_eq!(s.next_deadline(), None, "never scanned");
+    s.handle_notification(notification(method::CONFIGURE, mode("all")), now);
+    assert_eq!(s.next_deadline(), None, "a mode change while idle");
+
+    let (mut s, _rx, now, w) = scanning(&root, json!({}));
+    s.handle_work(w, now + ms(20));
+    s.tick(now + ms(20) + VIEW_DELAY);
+    assert_eq!(s.next_deadline(), None, "scan applied and view built");
+}
+
+#[test]
+fn a_new_scan_restarts_the_counts() {
+    let (_t, root) = workspace();
+    let (mut s, rx, now, _w) = scanning(&root, json!({}));
+    s.tick(now + ms(100));
+    s.full_rescan(ScanTrigger::Refresh, now + ms(400));
+    let _ = next_walk(&s);
+    s.tick(now + ms(500));
+    let m = progress_messages(&rx);
+    assert_eq!(m.len(), 2);
+    assert_eq!(
+        (
+            &m[1]["generation"],
+            &m[1]["filesScanned"],
+            &m[1]["elapsedMs"]
+        ),
+        (&json!(s.scan_generation), &json!(2), &json!(100))
+    );
+    assert_ne!(m[0]["generation"], m[1]["generation"]);
 }
