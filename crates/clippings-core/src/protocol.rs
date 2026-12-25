@@ -29,6 +29,7 @@ pub mod method {
     pub const DID_CHANGE_WORKSPACE_FOLDERS: &str = "workspace/didChangeWorkspaceFolders";
     pub const REGISTER_CAPABILITY: &str = "client/registerCapability";
     pub const UNREGISTER_CAPABILITY: &str = "client/unregisterCapability";
+    pub const PUBLISH_DIAGNOSTICS: &str = "textDocument/publishDiagnostics";
 }
 
 // ---- Standard LSP payloads ----
@@ -144,6 +145,27 @@ pub struct DidChangeWorkspaceFoldersParams {
     pub event: WorkspaceFoldersChange,
 }
 
+/// An LSP diagnostic: one entry in the Problems panel.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct Diagnostic {
+    pub range: Range,
+    /// `1` error, `2` warning, `3` information, `4` hint.
+    pub severity: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    pub source: String,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PublishDiagnosticsParams {
+    pub uri: String,
+    /// The document version the list was built from; absent for a file on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<i32>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
 // ---- Custom messages ----
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -255,5 +277,50 @@ mod tests {
         assert_eq!(v["needsScan"], true);
         assert_eq!(v["viewTitle"], "Tree");
         assert_eq!(v["statusBar"]["visible"], false);
+    }
+
+    #[test]
+    fn publish_diagnostics_omits_absent_fields() {
+        let r = Range {
+            start: Position {
+                line: 1,
+                character: 3,
+            },
+            end: Position {
+                line: 1,
+                character: 7,
+            },
+        };
+        let d = |code: Option<&str>| Diagnostic {
+            range: r,
+            severity: 3,
+            code: code.map(String::from),
+            source: "Clippings".into(),
+            message: "fix".into(),
+        };
+        let v = serde_json::to_value(PublishDiagnosticsParams {
+            uri: "file:///w/a.ts".into(),
+            version: None,
+            diagnostics: vec![d(None)],
+        })
+        .unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({ "uri": "file:///w/a.ts", "diagnostics": [{
+                "range": { "start": { "line": 1, "character": 3 }, "end": { "line": 1, "character": 7 } },
+                "severity": 3, "source": "Clippings", "message": "fix" }] })
+        );
+        let v = serde_json::to_value(PublishDiagnosticsParams {
+            uri: "file:///w/a.ts".into(),
+            version: Some(4),
+            diagnostics: vec![d(Some("TODO"))],
+        })
+        .unwrap();
+        assert_eq!(v["version"], 4);
+        assert_eq!(v["diagnostics"][0]["code"], "TODO");
+        assert_eq!(
+            method::PUBLISH_DIAGNOSTICS,
+            "textDocument/publishDiagnostics"
+        );
     }
 }

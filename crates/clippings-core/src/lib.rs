@@ -19,6 +19,7 @@ pub mod model;
 pub mod navigate;
 pub mod pattern;
 pub mod position;
+pub mod problems;
 pub mod protocol;
 pub mod report;
 pub mod roots;
