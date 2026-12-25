@@ -20,7 +20,7 @@ The Rust core runs as a separate process spawned by the extension over stdio. It
 
 - VS Code for the Web and virtual workspaces. Section 5.1 keeps a web build possible later.
 - An on-disk persisted index.
-- New features from todo-tree's issue tracker, such as git-diff-scoped views. Clippings adds exactly two features over todo-tree: the built-in never-index list (section 5.3) and file watching (section 5.10).
+- New features from todo-tree's issue tracker, such as git-diff-scoped views (lifted for the 2026-12-25 feature specs; see section 11.2). The original design added exactly two features over todo-tree: the built-in never-index list (section 5.3) and file watching (section 5.10).
 - Language-overridable `regex.regex`. todo-tree declares it but never honours it.
 - The rule above, "no new features beyond todo-tree", was lifted by the owner on 2026-12-25 for an epic of seven feature groups; `docs/superpowers/plans/2026-12-25-epic-roadmap.md` lists them, their order and their open decisions. The other non-goals in this list still stand.
 
@@ -428,6 +428,8 @@ New:
 | `server.path` | string | `""` | path to a server binary; `~` and `${workspaceFolder}` expand |
 | `server.logLevel` | `error`, `warn`, `info`, `debug`, `trace` | `info` | server log level in the output channel |
 | `trace.server` | `off`, `messages`, `verbose` | `off` | JSON-RPC message tracing, the language client's standard setting |
+| `tree.buttons.cycleViewStyle` | boolean | `false` | show one title bar button that cycles the view style (tree, flat, tags only) |
+| `tree.buttons.toggleExpansion` | boolean | `false` | show one title bar button that expands a collapsed tree and collapses an expanded one |
 
 Dropped:
 
@@ -438,7 +440,7 @@ Dropped:
 | `tree.showInExplorer`, `tree.showScanOpenFilesOrWorkspaceButton`, `tree.showTagsFromOpenFilesOnly` | deprecated and unread in todo-tree |
 | `general.debug` | replaced by `server.logLevel`; the importer maps `true` to `debug` |
 
-In the settings UI, `filtering.builtInExcludes` sits in the Filtering group, and `server.path`, `server.logLevel` and `trace.server` form a Server group in the place of todo-tree's dropped Ripgrep group.
+In the settings UI, `filtering.builtInExcludes` sits in the Filtering group, and `server.path`, `server.logLevel` and `trace.server` form a Server group in the place of todo-tree's dropped Ripgrep group. `tree.buttons.cycleViewStyle` and `tree.buttons.toggleExpansion` sit in the Buttons group, after `tree.buttons.viewStyle` and `tree.buttons.expand` respectively. Each `tree.buttons.*` setting governs one button and only that one.
 
 ### 7.3 Importing todo-tree settings
 
@@ -491,7 +493,9 @@ One server serves all workspace folders in a window.
 
 Every todo-tree command exists under the `clippings.` prefix with the same suffix, title, icon, menu placement and when-clause, with `todo-tree-*` context keys renamed `clippings-*`. Menu when-clauses test `view == clippings-view` where todo-tree matched `view =~ /todo-tree/`. The Show Tree View context menu entry's clause is parenthesised, `view == clippings-view && (clippings-flat == true || clippings-tags-only == true)`, so its second condition stays inside the view guard. That covers the 34 declared commands and the three registration-only commands `openUrl`, `stopScan` and `onStatusBarClicked` (inventory §7, §4.8).
 
-New commands: `clippings.importTodoTreeSettings`, `clippings.restartServer`, `clippings.showLog`.
+New commands: `clippings.importTodoTreeSettings`, `clippings.restartServer`, `clippings.showLog`, `clippings.cycleViewStyle`, `clippings.toggleTreeExpansion`.
+
+`clippings.cycleViewStyle` steps the effective view style from tree to flat to tags only and back to tree, writing the same view state the matching Show ... View command would; `flat` and `tagsOnly` both set counts as tags only. `clippings.toggleTreeExpansion` runs the equivalent of `clippings.collapse` when the tree is expanded and of `clippings.expand` when it is not. The toggle follows the `expanded` flag, the last whole-tree choice, not the nodes opened by hand, and is disabled when `clippings-collapsible` is false. Each has one `view/title` entry in the same slot as the button it mirrors (`navigation@4` for view style, `navigation@9` for expansion), and its `when` clause tests only its own `show` key, so the button is present in every view state. Neither has a context menu entry or a keybinding. Both are serialised, so quick repeats run one after another and never interleave. Details are in `2026-12-25-view-toggles-design.md`.
 
 **Context keys** are set by the client after every configuration change and every `clippings/status`:
 
@@ -499,6 +503,7 @@ New commands: `clippings.importTodoTreeSettings`, `clippings.restartServer`, `cl
 |---|---|
 | `clippings-show-reveal-button` | `tree.buttons.reveal && !tree.trackFile` |
 | `clippings-show-scan-mode-button`, `-view-style-button`, `-group-by-tag-button`, `-group-by-sub-tag-button`, `-filter-button`, `-refresh-button`, `-expand-button`, `-export-button` | the matching `tree.buttons.*` setting |
+| `clippings-show-cycle-view-style-button`, `clippings-show-toggle-expansion-button` | `tree.buttons.cycleViewStyle`, `tree.buttons.toggleExpansion` |
 | `clippings-expanded`, `clippings-flat`, `clippings-tags-only`, `clippings-grouped-by-tag`, `clippings-grouped-by-sub-tag` | the effective view state |
 | `clippings-filtered` | a filter text is set |
 | `clippings-collapsible` | `!tagsOnly || groupedByTag || groupedBySubTag` |
@@ -626,6 +631,8 @@ New behaviour:
 - **File watching.** Changes on disk update the tree through VS Code's file watcher, in every mode that walks roots, including saves in `workspace only` mode. todo-tree 0.0.224 had no watcher and relied on git or periodic polling.
 - **Built-in never-index list** (section 5.3).
 - **Own icon artwork** for the view container, the two todo icons and the default gutter icon (section 7.7).
+- **Cycle View Style.** One command, `clippings.cycleViewStyle`, steps tree, flat, tags only, with an optional title bar button (`tree.buttons.cycleViewStyle`) that is present in every view state. todo-tree has three state-dependent commands and no button when `tree.flat` and `tree.tagsOnly` are both set.
+- **Toggle Tree Expansion.** One command, `clippings.toggleTreeExpansion`, expands a collapsed tree and collapses an expanded one, with an optional title bar button (`tree.buttons.toggleExpansion`).
 
 Fixes:
 
