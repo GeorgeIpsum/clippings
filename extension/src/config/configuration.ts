@@ -1,11 +1,12 @@
 // The configuration object the client sends in `initialize` and
 // `clippings/configure` (spec 6.3). Pure: the caller reads the settings.
 
-import type { Filtering, General, Highlights, RegexSettings, Settings, Tree, ViewState } from '../protocol';
+import type { Filtering, General, Highlights, Languages, RegexSettings, Settings, Tree, ViewState } from '../protocol';
 import type { PersistedViewState } from '../state/viewState';
+import { configuredLanguageIds, languageAssociations, type ContributedLanguage } from './languages';
 
 /** The `clippings.*` groups the server reads, as VS Code resolves them at window level. */
-export const GROUPS = ['general', 'highlights', 'filtering', 'tree', 'regex'] as const;
+export const GROUPS = ['general', 'highlights', 'filtering', 'tree', 'regex', 'languages'] as const;
 export type Group = (typeof GROUPS)[number];
 
 export interface ConfigurationSources {
@@ -16,6 +17,13 @@ export interface ConfigurationSources {
   searchExclude: unknown;
   explorerCompactFolders: unknown;
   viewState: PersistedViewState;
+  /**
+   * `contributes.languages` of every installed extension, and
+   * `files.associations`. Thunks: neither is read unless a custom pattern
+   * names a language id.
+   */
+  contributedLanguages: () => ContributedLanguage[];
+  fileAssociations: () => unknown;
 }
 
 /** Keys of a VS Code exclude object whose value is exactly `true`. */
@@ -46,20 +54,20 @@ export function viewStateOf(persisted: PersistedViewState): ViewState {
 }
 
 export function buildConfiguration(src: ConfigurationSources): Settings {
+  const languageIds = configuredLanguageIds(src.groups.languages);
   return {
     general: group<General>(src.groups.general),
     highlights: group<Highlights>(src.groups.highlights),
     filtering: group<Filtering>(src.groups.filtering),
     tree: group<Tree>(src.groups.tree),
     regex: group<RegexSettings>(src.groups.regex),
-    // Placeholder until the `languages` group is read from the settings.
-    languages: { customPatterns: [] },
+    languages: group<Languages>(src.groups.languages),
     viewState: viewStateOf(src.viewState),
     filesExclude: trueKeys(src.filesExclude),
     searchExclude: trueKeys(src.searchExclude),
     explorerCompactFolders: src.explorerCompactFolders === true,
-    // Placeholder until the associations are computed from the editor.
-    languageAssociations: {},
+    languageAssociations:
+      languageIds.length === 0 ? {} : languageAssociations(languageIds, src.contributedLanguages(), src.fileAssociations()),
   };
 }
 

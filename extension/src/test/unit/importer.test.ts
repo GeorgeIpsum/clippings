@@ -9,10 +9,10 @@ const manifest = JSON.parse(readFileSync(resolve(__dirname, '../../../package.js
 };
 
 describe('importer keys', () => {
-  it('cover exactly the manifest settings: 61 carried and 6 new', () => {
+  it('cover exactly the manifest settings: 61 carried and 10 new', () => {
     const declared = manifest.contributes.configuration.flatMap((g) => Object.keys(g.properties)).sort();
     assert.equal(CARRIED_KEYS.length, 61);
-    assert.equal(NEW_KEYS.length, 6);
+    assert.equal(NEW_KEYS.length, 10);
     assert.deepEqual(CLIPPINGS_KEYS.map((k) => `clippings.${k}`).sort(), declared);
     assert.equal(DROPPED_KEYS.length, 9);
   });
@@ -27,6 +27,7 @@ describe('importer keys', () => {
     assert.deepEqual(mapSetting('tree.buttons.cycleViewStyle', true), {
       skip: 'todo-tree.tree.buttons.cycleViewStyle has no Clippings equivalent',
     });
+    assert.ok('skip' in mapSetting('regex.commentAware', true));
   });
 });
 

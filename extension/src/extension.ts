@@ -12,7 +12,7 @@ import { registerSettingCommands } from './commands/settings';
 import { registerStatusBarCommand } from './commands/statusBar';
 import { registerViewCommands } from './commands/view';
 import { affectsServer, readConfiguration } from './config/read';
-import { ConfigurationSync, replacesTree } from './config/sync';
+import { ConfigurationSync, replacesTree, usesLanguageIds } from './config/sync';
 import { SettingWriter } from './config/writes';
 import { ContextKeys } from './context/apply';
 import { contextValues } from './context/keys';
@@ -146,6 +146,11 @@ export function activate(context: vscode.ExtensionContext): ClippingsApi {
       if (e.affectsConfiguration('clippings.tree.expanded')) {
         resetExpansion({ expansion, provider }, replacesTree(push));
       }
+    }),
+    // Installing or removing a language extension changes the associations
+    // sent for the language ids that custom patterns name.
+    vscode.extensions.onDidChange(() => {
+      if (usesLanguageIds(sync.current)) sync.push();
     }),
     vscode.window.onDidChangeActiveTextEditor((editor) => {
       server.activeEditor(activeUri());

@@ -1,5 +1,6 @@
 import * as assert from 'node:assert/strict';
 import { buildConfiguration, effectiveView, nextExpanded, nextViewStyle, trueKeys, viewStateOf } from '../../config/configuration';
+import { usesLanguageIds } from '../../config/sync';
 import type { PersistedViewState } from '../../state/viewState';
 
 const empty: PersistedViewState = { currentFilter: '', filtered: false, includeGlobs: [], excludeGlobs: [] };
@@ -13,7 +14,7 @@ describe('configuration builder', () => {
     assert.deepEqual(trueKeys('nope'), []);
   });
 
-  it('nests the five groups and adds the VS Code settings and view state', () => {
+  it('nests the six groups and adds the VS Code settings and view state', () => {
     const settings = buildConfiguration({
       groups: {
         general: { tags: ['TODO'], statusBarClickBehaviour: 'cycle' },
@@ -21,7 +22,10 @@ describe('configuration builder', () => {
         filtering: { excludeGlobs: [] },
         tree: { flat: true, buttons: { reveal: true } },
         regex: { regex: '($TAGS)' },
+        languages: { customPatterns: [{ extensions: ['just'], lineComments: ['#'] }] },
       },
+      contributedLanguages: () => [],
+      fileAssociations: () => ({}),
       filesExclude: { '**/.git': true, '**/.DS_Store': false },
       searchExclude: { '**/dist': true },
       explorerCompactFolders: true,
@@ -31,6 +35,8 @@ describe('configuration builder', () => {
     assert.equal(settings.highlights.enabled, false);
     assert.equal(settings.tree.flat, true);
     assert.equal(settings.regex.regex, '($TAGS)');
+    assert.deepEqual(settings.languages, { customPatterns: [{ extensions: ['just'], lineComments: ['#'] }] });
+    assert.deepEqual(settings.languageAssociations, {});
     assert.deepEqual(settings.filesExclude, ['**/.git']);
     assert.deepEqual(settings.searchExclude, ['**/dist']);
     assert.equal(settings.explorerCompactFolders, true);
@@ -41,7 +47,9 @@ describe('configuration builder', () => {
 
   it('treats a missing group as empty so the server fills defaults', () => {
     const settings = buildConfiguration({
-      groups: { general: undefined, highlights: null, filtering: 3, tree: {}, regex: {} },
+      groups: { general: undefined, highlights: null, filtering: 3, tree: {}, regex: {}, languages: 'nope' },
+      contributedLanguages: () => [],
+      fileAssociations: () => ({}),
       filesExclude: undefined,
       searchExclude: undefined,
       explorerCompactFolders: 'yes',
@@ -50,7 +58,53 @@ describe('configuration builder', () => {
     assert.deepEqual(settings.general, {});
     assert.deepEqual(settings.highlights, {});
     assert.deepEqual(settings.filtering, {});
+    assert.deepEqual(settings.languages, {});
+    assert.deepEqual(settings.languageAssociations, {});
     assert.equal(settings.explorerCompactFolders, false);
+  });
+
+  describe('language sources', () => {
+    let reads = 0;
+    const base = {
+      filesExclude: {},
+      searchExclude: {},
+      explorerCompactFolders: false,
+      viewState: empty,
+      contributedLanguages: () => {
+        reads += 1;
+        return [{ id: 'bicep', extensions: ['.bicep'] }];
+      },
+      fileAssociations: () => {
+        reads += 1;
+        return { '*.txt': 'bicep' };
+      },
+    };
+    const groups = { general: {}, highlights: {}, filtering: {}, tree: {}, regex: {} };
+    const build = (languages: unknown) => buildConfiguration({ ...base, groups: { ...groups, languages } });
+    const withoutIds = { customPatterns: [{ extensions: ['x'], lineComments: ['#'] }] };
+    const withIds = { customPatterns: [{ languageIds: ['bicep'], lineComments: ['//'] }] };
+
+    it('reads language sources only when a custom pattern names a language id', () => {
+      reads = 0;
+      const none = build(withoutIds);
+      assert.deepEqual(none.languageAssociations, {});
+      assert.equal(reads, 0);
+      const some = build(withIds);
+      assert.equal(reads, 2);
+      assert.deepEqual(some.languageAssociations, {
+        bicep: { extensions: ['.bicep', '.txt'], filenames: [], filenamePatterns: [] },
+      });
+      assert.deepEqual(some.languages.customPatterns, [{ languageIds: ['bicep'], lineComments: ['//'] }]);
+      assert.deepEqual(build(undefined).languages, {});
+      assert.deepEqual(JSON.parse(JSON.stringify(some)), some);
+    });
+
+    it('knows when a push depends on installed extensions', () => {
+      assert.equal(usesLanguageIds(build(withIds)), true);
+      assert.equal(usesLanguageIds(build(withoutIds)), false);
+      assert.equal(usesLanguageIds(build(undefined)), false);
+      assert.equal(usesLanguageIds(build({ customPatterns: [{ languageIds: [] }, { languageIds: [7] }] })), false);
+    });
   });
 
   it('omits view flags the user never clicked', () => {
