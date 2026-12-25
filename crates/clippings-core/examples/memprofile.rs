@@ -127,7 +127,7 @@ fn fake(files: usize, per: usize, root: &str) {
     let text: String = (0..per)
         .map(|t| format!("  // TODO fix the edge case number {t} in handler 1234\n  code();\n"))
         .collect();
-    let template = scan_text(&pat, text.as_bytes(), "a.ts");
+    let template = scan_text(&pat, text.as_bytes(), "a.ts", None);
     let roots = vec![PathBuf::from(root)];
     let s0 = snap();
     let mut index = Index::new();
@@ -378,7 +378,7 @@ fn main() {
         drop(bytes);
         text_bytes += text.len();
         let uri = format!("file://{}", path.display());
-        let todos = scan_text(&pat, text.as_bytes(), &path.to_string_lossy());
+        let todos = scan_text(&pat, text.as_bytes(), &path.to_string_lossy(), None);
         doc_todos += todos.len();
         index.set_buffer(BufferEntry {
             uri: uri.clone(),
@@ -413,7 +413,7 @@ fn main() {
     let mut decor = serde_json::Map::new();
     let mut measure_decor = |name: &str, text: &str| {
         let s = reset_peak();
-        let todos = scan_text(&pat, text.as_bytes(), "a.ts");
+        let todos = scan_text(&pat, text.as_bytes(), "a.ts", None);
         let ranges = decorate(text.as_bytes(), &todos, &settings, &pat);
         let (peak, _) = peak_above(s);
         let n: usize = ranges.values().map(Vec::len).sum();

@@ -1,12 +1,13 @@
 //! Regex construction (spec section 5.4): `($TAGS)` expansion, flags,
 //! engine selection and the fancy-regex fallback.
 
+use crate::comments::SyntaxTable;
 use crate::config::CoreConfig;
 use crate::decorations::CaptureRegex;
 use crate::CoreError;
 use grep_matcher::{Match, Matcher, NoCaptures, NoError};
 use grep_regex::{ErrorKind, RegexMatcher, RegexMatcherBuilder};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 pub const TAGS_TOKEN: &str = "($TAGS)";
 
@@ -238,6 +239,10 @@ pub struct ScanPattern {
     pub case_sensitive: bool,
     /// Inline flags for the source: `(?m)` plus `i` and `s` as configured.
     pub flags: String,
+    /// Comment syntax per file: the built-in table and the custom patterns.
+    pub syntax: Arc<SyntaxTable>,
+    /// One warning per custom pattern the table had to skip.
+    pub syntax_warnings: Vec<String>,
     /// The pattern with capture groups for `capture-groups:n,m` highlights,
     /// compiled on first use.
     captures: OnceLock<Option<CaptureRegex>>,
@@ -326,6 +331,8 @@ pub fn build(cfg: &CoreConfig) -> Result<ScanPattern, CoreError> {
         .transpose()
         .map_err(|e| CoreError::InvalidRegex(format!("subTagRegex: {e}")))?;
 
+    let (syntax, syntax_warnings) = SyntaxTable::new(cfg);
+
     Ok(ScanPattern {
         source,
         matcher,
@@ -336,6 +343,8 @@ pub fn build(cfg: &CoreConfig) -> Result<ScanPattern, CoreError> {
         sub_tag_re,
         case_sensitive: cfg.regex_case_sensitive,
         flags: flag_prefix(cfg),
+        syntax: Arc::new(syntax),
+        syntax_warnings,
         captures: OnceLock::new(),
     })
 }
@@ -402,7 +411,8 @@ mod tests {
             ..Default::default()
         };
         cfg.whole_word_by_tag.insert("TODO".into(), false);
-        let t = crate::scanner::scan_text(&build(&cfg).unwrap(), b"// TODOS\n// BUGGY\n", "a.ts");
+        let t =
+            crate::scanner::scan_text(&build(&cfg).unwrap(), b"// TODOS\n// BUGGY\n", "a.ts", None);
         assert_eq!(t.len(), 1);
         assert_eq!((t[0].tag.as_str(), t[0].after.as_str()), ("TODO", "S"));
     }
@@ -535,7 +545,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(found, vec![(8, 12), (22, 27)]);
-        let t = crate::scanner::scan_text(&p, hay, "a.ts");
+        let t = crate::scanner::scan_text(&p, hay, "a.ts", None);
         assert_eq!(
             t.iter()
                 .map(|t| (t.tag.as_str(), t.start.line, t.start.character))
@@ -556,7 +566,7 @@ mod tests {
         assert_eq!(p.engine, Engine::Fancy);
         let bad = format!("// TODO {}\n", "x".repeat(40));
         let text = format!("// TODO before\n{bad}// FIXME after\n// BUG last\n");
-        let t = crate::scanner::scan_text(&p, text.as_bytes(), "a.ts");
+        let t = crate::scanner::scan_text(&p, text.as_bytes(), "a.ts", None);
         let found: Vec<(&str, u32)> = t.iter().map(|t| (t.tag.as_str(), t.start.line)).collect();
         assert!(found.contains(&("TODO", 0)), "{found:?}");
         assert!(found.contains(&("FIXME", 2)), "{found:?}");
@@ -606,7 +616,7 @@ mod tests {
             "é😀 // TODO x\n".as_bytes(),
             b"\xe9\xff // TODO x\n".as_slice(),
         ] {
-            let t = crate::scanner::scan_text(&p, text, "a.ts");
+            let t = crate::scanner::scan_text(&p, text, "a.ts", None);
             assert_eq!(
                 t.iter().map(|t| t.tag.as_str()).collect::<Vec<_>>(),
                 vec!["TODO"],

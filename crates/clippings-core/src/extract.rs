@@ -1,6 +1,6 @@
 //! Tag extraction (spec section 5.6), a port of todo-tree's `extractTag`.
 
-use crate::comments::syntax_for;
+use crate::comments::CommentSyntax;
 use crate::pattern::ScanPattern;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,7 +28,13 @@ fn configured_spelling(p: &ScanPattern, found: &str) -> String {
 
 /// `window` starts at the match start and ends at the end of the match's
 /// first line, capped. `match_len` is the match length within the window.
-pub fn extract(p: &ScanPattern, window: &str, match_len: usize, path: &str) -> Extracted {
+/// `syntax` is the file's comment syntax, when it is known.
+pub fn extract(
+    p: &ScanPattern,
+    window: &str,
+    match_len: usize,
+    syntax: Option<&CommentSyntax>,
+) -> Extracted {
     let (tag, tag_range, right) = match &p.tag_re {
         Some(re) => match re.find(window) {
             Some(m) => (
@@ -54,9 +60,9 @@ pub fn extract(p: &ScanPattern, window: &str, match_len: usize, path: &str) -> E
     let mut right = right.trim().to_string();
     // A block comment opened before the tag closes at the end of the line.
     let opened_before = &window[..tag_range.map_or(0, |r| r.0)];
-    for (open, close) in syntax_for(path).block {
-        if opened_before.contains(open) {
-            if let Some(stripped) = right.strip_suffix(close) {
+    for (open, close) in syntax.map_or(&[][..], |s| &s.block) {
+        if opened_before.contains(open.as_str()) {
+            if let Some(stripped) = right.strip_suffix(close.as_str()) {
                 right = stripped.trim_end().to_string();
             }
         }
@@ -86,7 +92,8 @@ mod tests {
     use crate::pattern::build;
 
     fn ex(cfg: CoreConfig, window: &str, path: &str) -> Extracted {
-        extract(&build(&cfg).unwrap(), window, 0, path)
+        let p = build(&cfg).unwrap();
+        extract(&p, window, 0, p.syntax.resolve(path, None))
     }
 
     #[test]
@@ -137,7 +144,7 @@ mod tests {
             ..Default::default()
         };
         let p = build(&cfg).unwrap();
-        let e = extract(&p, "NOTE(bob) read this", 9, "a.ts");
+        let e = extract(&p, "NOTE(bob) read this", 9, p.syntax.resolve("a.ts", None));
         assert_eq!(e.tag, "NOTE(bob)");
         assert_eq!(e.after, "read this");
     }

@@ -133,7 +133,7 @@ fn todo_file(path: PathBuf, after: &str) -> FileResult {
     let text = format!("// TODO {after}\n");
     let pattern = pattern::build(&crate::config::CoreConfig::default()).unwrap();
     FileResult {
-        todos: scan_text(&pattern, text.as_bytes(), &path.to_string_lossy()),
+        todos: scan_text(&pattern, text.as_bytes(), &path.to_string_lossy(), None),
         path,
     }
 }

@@ -25,7 +25,7 @@ fn view_rebuild_and_diff_with_10k_todos_under_15ms() {
     let text: String = (0..20)
         .map(|i| format!("code();\n// TODO item {i}\n"))
         .collect();
-    let todos = scan_text(&p, text.as_bytes(), "a.ts");
+    let todos = scan_text(&p, text.as_bytes(), "a.ts", None);
     let paths: Vec<PathBuf> = (0..500)
         .map(|i| PathBuf::from(format!("/w/d{}/f{i}.ts", i % 50)))
         .collect();
@@ -75,7 +75,7 @@ fn decorations_for_a_50k_line_buffer_under_20ms() {
     let mut times = Vec::new();
     for _ in 0..15 {
         let start = Instant::now();
-        let todos = scan_text(&p, text.as_bytes(), "a.ts");
+        let todos = scan_text(&p, text.as_bytes(), "a.ts", None);
         let d = decorate(text.as_bytes(), &todos, &s, &p);
         assert_eq!(d["TODO"].len(), 500);
         times.push(start.elapsed().as_secs_f64() * 1000.0);

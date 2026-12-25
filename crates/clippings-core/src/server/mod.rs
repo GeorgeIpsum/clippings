@@ -380,7 +380,7 @@ impl Server {
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_else(|| doc.uri.clone());
-        scan_text(&self.pattern, doc.text.as_bytes(), &path)
+        scan_text(&self.pattern, doc.text.as_bytes(), &path, None)
     }
 
     /// Rescans an open buffer and feeds the index when auto-refresh is on or

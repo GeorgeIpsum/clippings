@@ -1,6 +1,6 @@
 //! Scanning one file's contents into todos (spec section 5.5).
 
-use crate::comments::strip_line_comment;
+use crate::comments::{strip_line_comment, CommentSyntax};
 use crate::extract::extract;
 use crate::fs::Fs;
 use crate::model::{ExtraLine, Todo};
@@ -52,13 +52,38 @@ fn ceil_char_boundary(b: &[u8], mut i: usize) -> usize {
     i
 }
 
+/// A file's comment syntax, resolved on the file's first todo: a file
+/// without one never pays for the lookup.
+struct LazySyntax<'a> {
+    path: &'a str,
+    language_id: Option<&'a str>,
+    /// `None` until resolved; then the syntax, if the file has a known one.
+    resolved: Option<Option<&'a CommentSyntax>>,
+}
+
+impl<'a> LazySyntax<'a> {
+    fn new(path: &'a str, language_id: Option<&'a str>) -> Self {
+        Self {
+            path,
+            language_id,
+            resolved: None,
+        }
+    }
+
+    fn get(&mut self, p: &'a ScanPattern) -> Option<&'a CommentSyntax> {
+        *self
+            .resolved
+            .get_or_insert_with(|| p.syntax.resolve(self.path, self.language_id))
+    }
+}
+
 /// Builds todos from one searcher match: `bytes` starts at a line start,
 /// `first_line` is its 0-based line number.
-fn todos_from_lines(
-    p: &ScanPattern,
+fn todos_from_lines<'a>(
+    p: &'a ScanPattern,
     bytes: &[u8],
     first_line: u32,
-    path: &str,
+    syntax: &mut LazySyntax<'a>,
     out: &mut Vec<Todo>,
 ) {
     let li = LineIndex::new(bytes);
@@ -85,7 +110,8 @@ fn todos_from_lines(
         let match_len = lossy
             .as_ref()
             .map_or(e.min(win_end) - s, |l| l.to_str(e.min(win_end) - s));
-        let ex = extract(p, text, match_len, path);
+        let syntax = syntax.get(p);
+        let ex = extract(p, text, match_len, syntax);
 
         let (line_start, _) = li.line_range(start_line);
         let before_start = ceil_char_boundary(bytes, s.saturating_sub(WINDOW_CAP).max(line_start));
@@ -98,7 +124,7 @@ fn todos_from_lines(
                 .filter_map(|l| {
                     let (a, b) = li.line_range(l);
                     let b = floor_char_boundary(bytes, b.min(a + WINDOW_CAP));
-                    let text = strip_line_comment(&String::from_utf8_lossy(&bytes[a..b]), path);
+                    let text = strip_line_comment(&String::from_utf8_lossy(&bytes[a..b]), syntax);
                     (!text.is_empty() && text != ex.tag).then(|| ExtraLine {
                         line: l as u32 + first_line,
                         text,
@@ -133,7 +159,7 @@ fn todos_from_lines(
 
 struct TodoSink<'a> {
     pattern: &'a ScanPattern,
-    path: &'a str,
+    syntax: LazySyntax<'a>,
     todos: Vec<Todo>,
     binary: bool,
 }
@@ -147,7 +173,7 @@ impl Sink for TodoSink<'_> {
             self.pattern,
             m.bytes(),
             first_line,
-            self.path,
+            &mut self.syntax,
             &mut self.todos,
         );
         Ok(true)
@@ -176,10 +202,16 @@ pub fn searcher(p: &ScanPattern) -> Searcher {
         .build()
 }
 
-fn scan_text_with(s: &mut Searcher, p: &ScanPattern, text: &[u8], path: &str) -> Vec<Todo> {
+fn scan_text_with(
+    s: &mut Searcher,
+    p: &ScanPattern,
+    text: &[u8],
+    path: &str,
+    language_id: Option<&str>,
+) -> Vec<Todo> {
     let mut sink = TodoSink {
         pattern: p,
-        path,
+        syntax: LazySyntax::new(path, language_id),
         todos: Vec::new(),
         binary: false,
     };
@@ -190,11 +222,14 @@ fn scan_text_with(s: &mut Searcher, p: &ScanPattern, text: &[u8], path: &str) ->
 }
 
 /// Scans decoded UTF-8 text held in memory, such as an open buffer.
-pub fn scan_text(p: &ScanPattern, text: &[u8], path: &str) -> Vec<Todo> {
-    scan_text_with(&mut searcher(p), p, text, path)
+/// `language_id` is the editor's language for the document, when the caller
+/// has one; it comes before `path` in choosing the comment syntax.
+pub fn scan_text(p: &ScanPattern, text: &[u8], path: &str, language_id: Option<&str>) -> Vec<Todo> {
+    scan_text_with(&mut searcher(p), p, text, path, language_id)
 }
 
-/// Scans a file on disk. `Ok(None)` means binary or skipped.
+/// Scans a file on disk; only its path chooses the comment syntax.
+/// `Ok(None)` means binary or skipped.
 pub fn scan_file(fs: &dyn Fs, p: &ScanPattern, path: &Path) -> io::Result<Option<Vec<Todo>>> {
     scan_file_with(&mut searcher(p), fs, p, path)
 }
@@ -210,7 +245,7 @@ pub fn scan_file_with(
     let path_str = path.to_string_lossy();
     let len = fs.len(path)? as usize;
     if len <= HEAP_LIMIT {
-        return Ok(decode(fs.read(path)?).map(|text| scan_text_with(s, p, &text, &path_str)));
+        return Ok(decode(fs.read(path)?).map(|text| scan_text_with(s, p, &text, &path_str, None)));
     }
     if p.multi_line {
         tracing::debug!("skipping {path_str}: larger than the multi-line heap limit");
@@ -219,7 +254,7 @@ pub fn scan_file_with(
     let reader = fs.open(path)?;
     let mut sink = TodoSink {
         pattern: p,
-        path: &path_str,
+        syntax: LazySyntax::new(&path_str, None),
         todos: Vec::new(),
         binary: false,
     };
@@ -239,7 +274,7 @@ mod tests {
     use crate::position::Position;
 
     fn scan(cfg: CoreConfig, text: &str, path: &str) -> Vec<Todo> {
-        scan_text(&build(&cfg).unwrap(), text.as_bytes(), path)
+        scan_text(&build(&cfg).unwrap(), text.as_bytes(), path, None)
     }
 
     #[test]
@@ -347,6 +382,45 @@ mod tests {
     }
 
     #[test]
+    fn a_custom_pattern_cleans_labels_in_regex_mode() {
+        let mut cfg = CoreConfig {
+            regex: r"(//)\s*($TAGS).*(\n\s*//\s{2,}.*)*".into(),
+            ..Default::default()
+        };
+        cfg.custom_patterns = vec![serde_json::from_value(serde_json::json!(
+            {"extensions": ["bicep"], "lineComments": ["//"], "blockComments": [["/*", "*/"]]}
+        ))
+        .unwrap()];
+        let t = scan(cfg.clone(), "// TODO first\n//   second\n", "a.bicep");
+        assert_eq!(t[0].extra_lines[0].text, "second");
+        cfg.regex = crate::config::DEFAULT_REGEX.into();
+        assert_eq!(scan(cfg, "/* TODO x */\n", "a.bicep")[0].after, "x");
+        assert_eq!(
+            scan(CoreConfig::default(), "/* TODO x */\n", "a.bicep")[0].after,
+            "x */"
+        );
+    }
+
+    #[test]
+    fn the_language_id_reaches_the_syntax_lookup() {
+        let cfg = CoreConfig {
+            custom_patterns: vec![serde_json::from_value(serde_json::json!(
+                {"languageIds": ["bicep"], "blockComments": [["/*", "*/"]]}
+            ))
+            .unwrap()],
+            ..Default::default()
+        };
+        let p = build(&cfg).unwrap();
+        let after = |id| {
+            scan_text(&p, b"/* TODO x */\n", "untitled:Untitled-1", id)[0]
+                .after
+                .clone()
+        };
+        assert_eq!(after(Some("bicep")), "x");
+        assert_eq!(after(None), "x */");
+    }
+
+    #[test]
     fn fancy_multi_line_match_reaches_across_lines() {
         // Look-behind needs fancy-regex; the match spans three lines.
         let cfg = CoreConfig {
@@ -411,7 +485,7 @@ mod tests {
     #[test]
     fn latin1_bytes_do_not_hide_todos() {
         let p = build(&CoreConfig::default()).unwrap();
-        let t = scan_text(&p, b"caf\xe9 // TODO latin1\n", "a.c");
+        let t = scan_text(&p, b"caf\xe9 // TODO latin1\n", "a.c", None);
         assert_eq!(t.len(), 1);
         assert_eq!(t[0].after, "latin1");
     }
@@ -419,7 +493,7 @@ mod tests {
     #[test]
     fn invalid_utf8_after_the_tag_keeps_tag_positions() {
         let p = build(&CoreConfig::default()).unwrap();
-        let t = scan_text(&p, b"// TODO caf\xe9\n", "a.c");
+        let t = scan_text(&p, b"// TODO caf\xe9\n", "a.c", None);
         assert_eq!(t.len(), 1);
         assert_eq!(
             (t[0].tag_start, t[0].tag_end),

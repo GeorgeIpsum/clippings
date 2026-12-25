@@ -196,7 +196,7 @@ mod tests {
         }
         f(&mut s);
         let p = build(&s.core()).unwrap();
-        let todos = scan_text(&p, text.as_bytes(), "a.ts");
+        let todos = scan_text(&p, text.as_bytes(), "a.ts", None);
         decorate(text.as_bytes(), &todos, &s, &p)
     }
 
@@ -305,7 +305,7 @@ mod tests {
             .custom_highlight
             .insert("alice".into(), Attributes::default());
         let p = build(&s.core()).unwrap();
-        let todos = scan_text(&p, text, "a.ts");
+        let todos = scan_text(&p, text, "a.ts", None);
         assert_eq!(todos[0].sub_tag.as_deref(), Some("alice"));
         let d = decorate(text, &todos, &s, &p);
         // Each invalid byte is one UTF-16 unit: "// TODO " is 8, the three bytes
@@ -393,7 +393,7 @@ mod tests {
         let p = build(&s.core()).unwrap();
         assert!(p.capture_regex_cached().is_none(), "compiled lazily");
         let text = b"caf\xe9 // TODO fix\n";
-        let todos = scan_text(&p, text, "a.ts");
+        let todos = scan_text(&p, text, "a.ts", None);
         let d = decorate(text, &todos, &s, &p);
         assert_eq!(d["TODO"], vec![r(0, 12, 0, 16)]);
         let first: *const CaptureRegex = p.capture_regex_cached().expect("cached");
