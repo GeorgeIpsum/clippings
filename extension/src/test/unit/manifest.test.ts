@@ -19,6 +19,8 @@ interface Setting {
   default?: unknown;
   type?: string;
   markdownDescription?: string;
+  enum?: string[];
+  markdownEnumDescriptions?: string[];
 }
 interface Manifest {
   publisher: string;
@@ -70,9 +72,9 @@ describe('manifest', () => {
     }
   });
 
-  it('declares 72 settings, all window scoped except server.path', () => {
+  it('declares 73 settings, all window scoped except server.path', () => {
     const keys = Object.keys(settings);
-    assert.equal(keys.length, 72);
+    assert.equal(keys.length, 73);
     for (const key of keys) {
       assert.ok(key.startsWith('clippings.'), key);
       const expected = key === 'clippings.server.path' ? 'machine-overridable' : 'window';
@@ -100,6 +102,23 @@ describe('manifest', () => {
     // No shipped tag carries a severity.
     for (const attrs of Object.values(custom.default)) assert.ok(!('problemSeverity' in attrs));
     assert.deepEqual(fallback.default, {});
+  });
+
+  it('declares the scan progress setting after statusBarClickBehaviour', () => {
+    const s = settings['clippings.general.showScanningProgress'];
+    assert.equal(s?.default, 'status bar');
+    assert.deepEqual(s?.enum, ['none', 'status bar', 'notification', 'tree', 'all']);
+    assert.equal(s?.markdownEnumDescriptions?.length, 5);
+    const group = manifest.contributes.configuration.find((g) => g.title === 'General');
+    const general = Object.keys(group?.properties ?? {});
+    assert.equal(
+      general.indexOf('clippings.general.showScanningProgress'),
+      general.indexOf('clippings.general.statusBarClickBehaviour') + 1,
+    );
+    assert.equal(
+      settings['clippings.general.statusBar']?.markdownEnumDescriptions?.[0],
+      'Show nothing in the status bar when idle',
+    );
   });
 
   it('declares the two single-button settings, off by default, after the buttons they mirror', () => {

@@ -39,6 +39,9 @@ export interface Range {
 export type RevealBehaviour = 'start of line' | 'start of todo' | 'end of todo';
 export type StatusBarMode = 'none' | 'total' | 'tags' | 'top three' | 'current file';
 export type ProblemsScope = 'none' | 'open files' | 'workspace';
+
+/** Where the progress of a full scan shows. The server reads an unknown name as `status bar`. */
+export type ScanProgressMode = 'none' | 'status bar' | 'notification' | 'tree' | 'all';
 export type ScanMode = 'workspace' | 'workspace only' | 'open files' | 'current file';
 export type UseBuiltInExcludes = 'none' | 'file excludes' | 'search excludes' | 'file and search excludes';
 
@@ -80,6 +83,7 @@ export interface General {
   tags: string[];
   showActivityBarBadge: boolean;
   problems: ProblemsScope;
+  showScanningProgress: ScanProgressMode;
 }
 
 export interface Highlights {

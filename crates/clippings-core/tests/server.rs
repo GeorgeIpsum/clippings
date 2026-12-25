@@ -394,6 +394,31 @@ fn a_setting_of_the_wrong_type_starts_on_the_defaults_with_a_warning() {
 }
 
 #[test]
+fn an_unknown_progress_mode_keeps_the_rest_of_the_configuration() {
+    let (_t, root) = workspace();
+    // The fixture is src/a.ts "// TODO alpha" and b.ts "// FIXME beta". On the
+    // defaults both show.
+    let mut s = settings();
+    s["general"] = json!({ "showScanningProgress": "bogus", "tags": ["FIXME"] });
+    let mut c = Client::start(&root, s, true);
+    let status = c.expect("clippings/status", |s| s["scanning"] == false);
+    assert_eq!(
+        status["warnings"],
+        json!([]),
+        "not an unreadable configuration"
+    );
+    c.expect("clippings/treeChanged", |_| true);
+    let top = c.children(None);
+    let root_id = top["nodes"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        labels(&c.children(Some(&root_id))),
+        vec!["b.ts"],
+        "the tags setting is in force, not the defaults"
+    );
+    c.shutdown();
+}
+
+#[test]
 fn a_nested_setting_of_the_wrong_type_names_its_full_path() {
     let (_t, root) = workspace();
     let mut c = Client::start(

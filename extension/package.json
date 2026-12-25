@@ -617,7 +617,7 @@
             ],
             "markdownDescription": "What to show in the status bar - nothing, total count, counts per tag, top three counts per tag or count of tags in the current file.",
             "markdownEnumDescriptions": [
-              "Only show the scanning status in the status bar",
+              "Show nothing in the status bar when idle",
               "Show the total count of tags in the status bar",
               "Show a breakdown of the count of each tag in the status bar",
               "Show the count of the top three tags in the status bar",
@@ -644,6 +644,26 @@
               "Toggle between showing total count and the top three tag counts",
               "Reveal the tree view",
               "Toggle highlighting"
+            ],
+            "type": "string",
+            "scope": "window"
+          },
+          "clippings.general.showScanningProgress": {
+            "default": "status bar",
+            "enum": [
+              "none",
+              "status bar",
+              "notification",
+              "tree",
+              "all"
+            ],
+            "markdownDescription": "Where to show progress while the workspace is being scanned.",
+            "markdownEnumDescriptions": [
+              "Do not show scanning progress",
+              "Show the number of files scanned in the status bar",
+              "Show scanning progress in a notification, with a button to stop the scan",
+              "Show scanning progress at the top of the tree view",
+              "Show scanning progress in the status bar, a notification and the tree view"
             ],
             "type": "string",
             "scope": "window"

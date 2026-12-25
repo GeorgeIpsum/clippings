@@ -7,7 +7,7 @@ use crate::config::{
     CoreConfig, CustomPattern, LanguageAssociation, ScanMode, UseBuiltInExcludes,
     DEFAULT_BUILT_IN_EXCLUDES, DEFAULT_REGEX, DEFAULT_TAGS,
 };
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
@@ -47,6 +47,38 @@ pub enum ProblemsScope {
     OpenFiles,
     #[serde(rename = "workspace")]
     Workspace,
+}
+
+/// Where the client shows the progress of a full scan. The server only tests
+/// it against `none`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Default)]
+pub enum ScanProgressMode {
+    #[serde(rename = "none")]
+    None,
+    #[default]
+    #[serde(rename = "status bar")]
+    StatusBar,
+    #[serde(rename = "notification")]
+    Notification,
+    #[serde(rename = "tree")]
+    Tree,
+    #[serde(rename = "all")]
+    All,
+}
+
+/// An unknown name reads as the default: rejecting it would make the whole
+/// configuration unreadable, and a typo in a display setting must not drop
+/// the user's tags and excludes.
+impl<'de> Deserialize<'de> for ScanProgressMode {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Ok(match String::deserialize(deserializer)?.as_str() {
+            "none" => Self::None,
+            "notification" => Self::Notification,
+            "tree" => Self::Tree,
+            "all" => Self::All,
+            _ => Self::StatusBar,
+        })
+    }
 }
 
 /// Per-tag highlight attributes (`customHighlight.<key>` and `defaultHighlight`).
@@ -101,6 +133,7 @@ pub struct General {
     pub tags: Vec<String>,
     pub show_activity_bar_badge: bool,
     pub problems: ProblemsScope,
+    pub show_scanning_progress: ScanProgressMode,
 }
 
 impl Default for General {
@@ -120,6 +153,7 @@ impl Default for General {
             tags: DEFAULT_TAGS.map(String::from).to_vec(),
             show_activity_bar_badge: false,
             problems: ProblemsScope::None,
+            show_scanning_progress: ScanProgressMode::StatusBar,
         }
     }
 }
@@ -346,11 +380,19 @@ pub struct Changes {
     pub view_mode: bool,
     /// `general.problems` changed. A severity change sets `styles` and `view`.
     pub problems: bool,
+    /// Where scan progress shows changed. Never a reason to rescan.
+    pub progress: bool,
 }
 
 impl Changes {
     pub fn any(&self) -> bool {
-        self.rescan || self.styles || self.view || self.status || self.timers || self.problems
+        self.rescan
+            || self.styles
+            || self.view
+            || self.status
+            || self.timers
+            || self.problems
+            || self.progress
     }
 }
 
@@ -484,6 +526,7 @@ impl Settings {
         c.timers = old.general.automatic_git_refresh_interval
             != self.general.automatic_git_refresh_interval
             || old.general.periodic_refresh_interval != self.general.periodic_refresh_interval;
+        c.progress = old.general.show_scanning_progress != self.general.show_scanning_progress;
         c.view_mode = old.view() != self.view() || old.tree.scan_mode != self.tree.scan_mode;
         c.problems = old.general.problems != self.general.problems;
         c
@@ -713,5 +756,61 @@ mod tests {
         s.highlights.default_highlight.problem_severity = Some("hint".into());
         let c = s.changes_from(&base);
         assert!(!c.problems && c.styles && c.view && !c.rescan);
+    }
+
+    #[test]
+    fn scan_progress_mode_wire_names_and_default() {
+        use ScanProgressMode::*;
+        assert_eq!(
+            Settings::default().general.show_scanning_progress,
+            StatusBar
+        );
+        for (name, mode) in [
+            ("none", None),
+            ("status bar", StatusBar),
+            ("notification", Notification),
+            ("tree", Tree),
+            ("all", All),
+        ] {
+            let s: Settings = serde_json::from_value(
+                serde_json::json!({ "general": { "showScanningProgress": name } }),
+            )
+            .unwrap();
+            assert_eq!(s.general.show_scanning_progress, mode);
+            assert_eq!(
+                serde_json::to_value(&s).unwrap()["general"]["showScanningProgress"],
+                name
+            );
+        }
+        // An unknown name must not make the whole configuration unreadable.
+        for unknown in ["bogus", "", "Status Bar"] {
+            let s: Settings = serde_json::from_value(serde_json::json!({
+                "general": { "showScanningProgress": unknown, "tags": ["XXX"] }
+            }))
+            .unwrap();
+            assert_eq!(s.general.show_scanning_progress, StatusBar);
+            assert_eq!(s.general.tags, ["XXX"]);
+        }
+        // The wrong type is unreadable, as for any setting.
+        assert!(serde_json::from_value::<Settings>(
+            serde_json::json!({ "general": { "showScanningProgress": 42 } })
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_progress_mode_change_sets_progress_alone() {
+        let base = Settings::default();
+        let mut s = base.clone();
+        s.general.show_scanning_progress = ScanProgressMode::None;
+        let c = s.changes_from(&base);
+        assert_eq!(
+            c,
+            Changes {
+                progress: true,
+                ..Default::default()
+            }
+        );
+        assert!(c.any());
     }
 }
