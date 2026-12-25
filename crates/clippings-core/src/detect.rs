@@ -149,8 +149,8 @@ fn lex_line(
     if in_block {
         let closer = first_closer(syntax, line);
         let limit = closer.map_or(line.len(), |(at, _)| at);
-        let first = skip(line, 0, limit, is_blank);
-        let token = skip(line, first, limit, |b| is_blank(b) || is_decoration(b));
+        let first = skip_blank(line, 0, limit, |_| false);
+        let token = skip_blank(line, first, limit, is_decoration);
         let tag = if token < limit {
             tag_at(line, token)
         } else {
@@ -178,14 +178,36 @@ fn lex_line(
 
     loop {
         if i >= bound {
-            match resume.take() {
-                Some(after_closer) => {
-                    i = after_closer;
+            let Some(after_closer) = resume.take() else {
+                return;
+            };
+            // No comment start before the closer. When the pair's opener is its
+            // closer (Python's quotes), a wrong block state makes this "closer" an
+            // opener, so it is judged as one. With a tag behind it, it was an
+            // opener: lexing goes on behind its own closer. With none, it was the
+            // closer, and code follows it.
+            if let Some(close) = symmetric_closer(syntax, line, bound, after_closer) {
+                let own_close =
+                    memmem::find(&line[after_closer..], close).map(|at| after_closer + at);
+                if judge(
+                    line,
+                    bound,
+                    close,
+                    own_close.unwrap_or(line.len()),
+                    tag_at,
+                    out,
+                ) {
+                    match own_close {
+                        Some(at) => i = at + close.len(),
+                        None => return,
+                    }
                     bound = line.len();
                     continue;
                 }
-                None => return,
             }
+            i = after_closer;
+            bound = line.len();
+            continue;
         }
         // Block openers are tested before the quote, so Python's `"""` opens a block.
         if let Some((open, close)) = opener_at(syntax, line, i) {
@@ -226,10 +248,13 @@ fn lex_line(
     }
 }
 
+/// The leaders of the default regex (`config::DEFAULT_REGEX`) that are text.
+const REGEX_LEADERS: [&[u8]; 5] = [b"//", b"#", b"<!--", b";", b"/*"];
+
 /// Judges the comment that `marker` (a line leader or a block opener) starts at
-/// `start`: between the marker and the tag there may be only whitespace and
-/// decoration characters, and nothing at or past `limit` (the block's closer, or
-/// the line end) is looked at.
+/// `start`, and says whether it pushed a hit: between the marker and the tag
+/// there may be only whitespace and decoration characters, and nothing at or
+/// past `limit` (the block's closer, or the line end) is looked at.
 fn judge(
     line: &[u8],
     start: usize,
@@ -237,34 +262,44 @@ fn judge(
     limit: usize,
     tag_at: TagAt,
     out: &mut Vec<Hit>,
-) {
+) -> bool {
     let text = start + marker.len();
     let repeat = marker[marker.len() - 1];
-    let token = skip(line, text, limit, |b| {
-        is_blank(b) || is_decoration(b) || b == repeat
-    });
+    let token = skip_blank(line, text, limit, |b| is_decoration(b) || b == repeat);
     if token >= limit {
-        return;
+        return false;
     }
     let Some(end) = tag_at(line, token) else {
-        return;
+        return false;
     };
-    // The default regex starts at the last repeat of the leader that has only
-    // whitespace between it and the tag, so the hit starts there too.
+    // The hit starts where the default regex starts when it matches here: at the
+    // regex leader that has only whitespace between it and the tag, which may be
+    // a repeat of the marker (`/// TODO`) or another leader that the decoration
+    // run ends in (`//* TODO`), but never before the comment. A marker the regex
+    // does not know follows the same rule with its own last repeat.
     let mut gap = token;
-    while gap > text && is_blank(line[gap - 1]) {
-        gap -= 1;
+    loop {
+        match blank_before(line, gap, text) {
+            0 => break,
+            n => gap -= n,
+        }
     }
-    let start = if line[..gap].ends_with(marker) {
-        gap - marker.len()
-    } else {
-        start
+    let run = &line[..gap];
+    let fits = |leader: &[u8]| {
+        (run.ends_with(leader) && gap - leader.len() >= start).then(|| gap - leader.len())
     };
+    let start = REGEX_LEADERS
+        .iter()
+        .filter_map(|leader| fits(leader))
+        .min()
+        .or_else(|| fits(marker))
+        .unwrap_or(start);
     out.push(Hit {
         start,
         tag: (token, end),
         in_block: false,
     });
+    true
 }
 
 /// The tag of a Markdown list item: `^[ \t]*(-|\*|\+|\d+[.)])[ \t]+` then a tag.
@@ -299,8 +334,45 @@ fn skip(line: &[u8], from: usize, limit: usize, keep: impl Fn(u8) -> bool) -> us
     at
 }
 
-fn is_blank(b: u8) -> bool {
-    b.is_ascii_whitespace()
+/// The first index at or after `from`, below `limit`, that starts neither a
+/// whitespace character nor a byte that `extra` accepts.
+fn skip_blank(line: &[u8], from: usize, limit: usize, extra: impl Fn(u8) -> bool) -> usize {
+    let limit = limit.min(line.len());
+    let mut at = from;
+    while at < limit {
+        match blank_at(line, at, limit) {
+            0 if extra(line[at]) => at += 1,
+            0 => break,
+            n => at += n,
+        }
+    }
+    at
+}
+
+/// The byte length of the whitespace character that starts at `at` and ends at
+/// or before `limit`, or 0 when there is none. Whitespace is what `\s` of the
+/// default regex matches, the Unicode `White_Space` set, in UTF-8: a no-break
+/// space after a leader must not cost the todo.
+fn blank_at(line: &[u8], at: usize, limit: usize) -> usize {
+    match line.get(at..limit).unwrap_or_default() {
+        [0x09..=0x0d | b' ', ..] => 1,
+        // U+0085, U+00A0
+        [0xc2, 0x85 | 0xa0, ..] => 2,
+        // U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F, U+3000
+        [0xe1, 0x9a, 0x80, ..]
+        | [0xe2, 0x80, 0x80..=0x8a | 0xa8 | 0xa9 | 0xaf, ..]
+        | [0xe2, 0x81, 0x9f, ..]
+        | [0xe3, 0x80, 0x80, ..] => 3,
+        _ => 0,
+    }
+}
+
+/// The byte length of the whitespace character that ends at `at` and starts at
+/// or after `floor`, or 0.
+fn blank_before(line: &[u8], at: usize, floor: usize) -> usize {
+    (1..=3)
+        .find(|&n| at >= floor + n && blank_at(line, at - n, at) == n)
+        .unwrap_or(0)
 }
 
 fn is_decoration(b: u8) -> bool {
@@ -359,6 +431,21 @@ fn first_closer(syntax: &CommentSyntax, line: &[u8]) -> Option<(usize, usize)> {
             memmem::find(line, close.as_bytes()).map(|at| (at, at + close.len()))
         })
         .min()
+}
+
+/// The closer at `at..end`, when it belongs to a pair whose opener is the same text.
+fn symmetric_closer<'s>(
+    syntax: &'s CommentSyntax,
+    line: &[u8],
+    at: usize,
+    end: usize,
+) -> Option<&'s [u8]> {
+    syntax
+        .block
+        .iter()
+        .filter(|(open, close)| usable(open, close) && open == close)
+        .map(|(_, close)| close.as_bytes())
+        .find(|close| line.get(at..end) == Some(*close))
 }
 
 /// The offset after the closing quote of the string that opens at `at`, when
@@ -456,6 +543,39 @@ mod tests {
     }
 
     #[test]
+    fn whitespace_before_the_tag_is_what_the_regex_calls_whitespace() {
+        // The default regex's `\s*` is Unicode, so a no-break space after the leader
+        // (Option-Space on macOS) must not cost the todo.
+        assert_eq!(hit(&C, "//\u{a0}TODO", false), Some((0, 4)));
+        assert_eq!(hit(&C, "//\x0bTODO", false), Some((0, 3)));
+        assert_eq!(
+            hit(&C, "// \u{3000}\u{2003}\u{85} TODO", false),
+            Some((0, 12))
+        );
+        assert_eq!(hit(&C, "///\u{a0}TODO", false), Some((1, 5)));
+        assert_eq!(hit(&C, "\u{a0}*\u{2009}TODO a", true), Some((2, 6)));
+        assert_eq!(hit(&C, "\u{a0}*/ TODO = 1", true), None);
+        // Only whole whitespace characters: another character, or a cut-off one, is text.
+        assert_eq!(hit(&C, "//\u{a1}TODO", false), None);
+        assert_eq!(hit(&C, "//\u{200b}TODO", false), None);
+        let mut out = Vec::new();
+        accept_line(b"//\xc2TODO", false, &C, false, &tags, &mut out);
+        accept_line(b"//\xe2\x80", false, &C, false, &tags, &mut out);
+        accept_line(b"/*\xe2\x80*/\x80TODO", false, &C, false, &tags, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn the_regex_leaders_are_those_of_the_default_regex() {
+        let listed: Vec<String> = REGEX_LEADERS
+            .iter()
+            .map(|l| String::from_utf8_lossy(l).replace('*', r"\*"))
+            .collect();
+        let want = format!("({}|^|", listed.join("|"));
+        assert!(crate::config::DEFAULT_REGEX.starts_with(&want), "{want}");
+    }
+
+    #[test]
     fn decoration_characters_may_precede_the_tag() {
         // (start, tag start). The start is where the default regex starts when it matches:
         // the last leader repeat before the tag. `//!` and `/**` start at the comment start.
@@ -468,8 +588,22 @@ mod tests {
             (&HASH, "# # TODO", (2, 4)),
             (&SEMI, ";;; TODO", (2, 4)),
             (&C, "x(); /// TODO", (6, 9)),
+            // Another leader of the default regex ends right before the tag.
+            (&C, "//* TODO", (1, 4)),
+            (&C, "///* TODO", (2, 5)),
         ] {
             assert_eq!(hit(s, line, false), Some(want), "{line}");
+        }
+        for (s, line, want) in [
+            (syn(&[";;"], &[]), ";; TODO", (1, 3)),
+            (syn(&[], &[("<#", "#>")]), "<# TODO x #>", (1, 3)),
+            // A leader the default regex does not know keeps the last-repeat rule.
+            (syn(&["%"], &[]), "%% TODO", (1, 3)),
+            (syn(&["--"], &[]), "---- TODO", (2, 5)),
+            // The start never moves to before the comment.
+            (syn(&["--"], &[]), "<!-- TODO", (2, 5)),
+        ] {
+            assert_eq!(hit(&s, line, false), Some(want), "{line}");
         }
         assert_eq!(hit(&C, " * TODO a", true), Some((1, 3)));
         assert_eq!(hit(&C, "   TODO a", true), Some((3, 3)));
@@ -547,6 +681,21 @@ mod tests {
         assert_eq!(hit(&C, "/** TODO x", true), Some((0, 4)));
         assert_eq!(hit(&C, "foo(); /* TODO x */", true), Some((7, 10)));
         assert_eq!(hit(&C, "// FIXME x", true), Some((0, 3)));
+        // A pair whose opener is its closer: the "closer" of a false block is an opener.
+        assert_eq!(hit(&PY, r#""""TODO a"#, true), Some((0, 3)));
+        assert_eq!(hit(&PY, r#"    """TODO: summary.""""#, true), Some((4, 7)));
+        assert_eq!(hit(&PY, "'''TODO a", true), Some((0, 3)));
+        assert!(!all(&PY, r#""""TODO a"#, true)[0].in_block);
+        // Behind the rescued one-line block, lexing goes on after its own closer.
+        assert_eq!(
+            hits(&PY, r#""""TODO a""" # FIXME b"#, true),
+            [(0, 3), (13, 15)]
+        );
+        // With no tag behind it the closer is a closer, and code follows it as before.
+        assert_eq!(hit(&PY, r#"end."""  # TODO x"#, true), Some((9, 11)));
+        assert_eq!(hit(&PY, r#"""" x = 1  # TODO y"#, true), Some((11, 13)));
+        assert_eq!(hit(&PY, r#"""""#, true), None);
+        assert_eq!(hit(&PY, r#"x = 1  # TODO y """z"#, true), Some((7, 9)));
         // The rescued hit has its opener on the line, so it is not a continuation line.
         assert!(!all(&C, "/* TODO x */", true)[0].in_block);
         assert!(all(&C, " * TODO x */", true)[0].in_block);
@@ -683,6 +832,9 @@ mod tests {
             b"x",
             b"1.",
             "é".as_bytes(),
+            "\u{a0}".as_bytes(),
+            "\u{2003}".as_bytes(),
+            b"\xe2",
             b"\xff",
         ];
         let mut seed = 0x2545_f491_4f6c_dd1d_u64;
