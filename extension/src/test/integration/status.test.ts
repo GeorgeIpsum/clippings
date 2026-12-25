@@ -1,5 +1,6 @@
 import * as assert from 'node:assert/strict';
 import * as vscode from 'vscode';
+import type { ScanProgressParams } from '../../protocol';
 import type { ClippingsApi } from '../../testApi';
 import { DEFAULT_TREE } from './fixture';
 import { getApi, setSetting, treeBecomes, waitFor, whenIdle } from './helpers';
@@ -138,5 +139,173 @@ describe('status bar, badge and title', () => {
       await setSetting('regex.regex', undefined);
     }
     await waitFor('no error', () => api.test.server.status()?.error === null, [api.test.server.onStatus]);
+  });
+});
+
+describe('scan progress surfaces', () => {
+  let api: ClippingsApi;
+  const p: ScanProgressParams = {
+    generation: 1,
+    filesScanned: 12345,
+    filesWithTodos: 3,
+    currentFile: 'src/app.ts',
+    elapsedMs: 600,
+  };
+  const bar = () => api.test.statusBar();
+  const shown = () => api.test.scanProgress();
+  const surfaces = () => [shown().progress, shown().notification, api.test.tree.view.message];
+  const reset = async () => {
+    api.test.injectScanProgress(undefined);
+    await setSetting('general.showScanningProgress', undefined);
+  };
+
+  // The fixture scan ends before the first 100 ms tick, so these cases inject
+  // the scan and its progress. No real status may arrive meanwhile.
+  before(async () => {
+    api = await getApi();
+    await whenIdle(api);
+    await treeBecomes(api, DEFAULT_TREE);
+  });
+
+  it('shows progress in the status bar by default', async () => {
+    try {
+      api.test.injectScanProgress(p);
+      assert.deepEqual(bar(), {
+        text: 'Clippings: Scanning... 12,345 files',
+        tooltip: 'Scanning src/app.ts\nClick to interrupt scan',
+        command: 'clippings.stopScan',
+        visible: true,
+      });
+      assert.equal(shown().viewMessage, undefined);
+      assert.equal(shown().notification, false);
+    } finally {
+      await reset();
+    }
+  });
+
+  it('shows a notification only once the scan has run for 500 ms', async () => {
+    try {
+      await setSetting('general.showScanningProgress', 'notification');
+      api.test.injectScanProgress({ ...p, elapsedMs: 400 });
+      assert.equal(shown().notification, false);
+      api.test.injectScanProgress(p);
+      assert.equal(shown().notification, true);
+      assert.equal(bar()?.visible, false, 'the status bar is not taken over');
+      api.test.injectScanProgress({ ...p, generation: 2, filesScanned: 1, elapsedMs: 100 });
+      assert.equal(shown().notification, true, 'a scan that replaces a running one keeps the toast');
+    } finally {
+      await reset();
+    }
+  });
+
+  it('shows progress in the view message', async () => {
+    try {
+      await setSetting('general.showScanningProgress', 'tree');
+      api.test.injectScanProgress(p);
+      assert.equal(api.test.tree.view.message, 'Scanning... 12,345 files · src/app.ts');
+      assert.equal(bar()?.visible, false);
+      assert.equal(shown().notification, false);
+    } finally {
+      await reset();
+    }
+  });
+
+  it('shows all three, and nothing in none', async () => {
+    try {
+      await setSetting('general.showScanningProgress', 'all');
+      api.test.injectScanProgress(p);
+      assert.equal(bar()?.text, 'Clippings: Scanning... 12,345 files');
+      assert.equal(api.test.tree.view.message, 'Scanning... 12,345 files · src/app.ts');
+      assert.equal(shown().notification, true);
+      await setSetting('general.showScanningProgress', 'none');
+      assert.equal(bar()?.visible, false);
+      assert.equal(api.test.tree.view.message, undefined);
+      assert.equal(shown().notification, false);
+      await setSetting('general.showScanningProgress', 'tree');
+      assert.equal(api.test.tree.view.message, 'Scanning... 12,345 files · src/app.ts', 're-rendered from the held progress');
+    } finally {
+      await reset();
+    }
+  });
+
+  it('clears every surface when the scan ends', async () => {
+    try {
+      await setSetting('general.showScanningProgress', 'all');
+      api.test.injectScanProgress(p);
+      api.test.injectScanProgress(undefined);
+      assert.equal(bar()?.visible, false);
+      assert.equal(api.test.tree.view.message, undefined);
+      assert.deepEqual([shown().progress, shown().notification], [undefined, false]);
+    } finally {
+      await reset();
+    }
+  });
+
+  it('drops progress that arrives while no scan is running', async () => {
+    try {
+      await setSetting('general.showScanningProgress', 'all');
+      // The server is idle, so this is a message that outlived its scan.
+      api.test.deliverScanProgress(p);
+      assert.equal(shown().progress, undefined);
+      assert.equal(api.test.tree.view.message, undefined);
+    } finally {
+      await reset();
+    }
+  });
+
+  it('drops progress from an older scan generation', async () => {
+    try {
+      api.test.injectScanProgress({ ...p, generation: 5 });
+      api.test.deliverScanProgress({ ...p, generation: 4, filesScanned: 1 });
+      assert.equal(shown().progress?.filesScanned, 12345);
+    } finally {
+      await reset();
+    }
+  });
+
+  it('keeps a cancelled notification closed until the scan ends', async () => {
+    try {
+      await setSetting('general.showScanningProgress', 'notification');
+      api.test.injectScanProgress(p);
+      assert.equal(shown().notification, true);
+      api.test.cancelScanNotification();
+      assert.equal(shown().notification, false);
+      // The walk has not noticed the stop yet, so progress keeps coming.
+      api.test.deliverScanProgress({ ...p, filesScanned: 12400, elapsedMs: 700 });
+      assert.equal(shown().progress?.filesScanned, 12400, 'the message itself is still applied');
+      assert.equal(shown().notification, false, 'the toast does not come back');
+      // A scan that replaces the cancelled one is a new scan.
+      api.test.deliverScanProgress({ ...p, generation: 2 });
+      assert.equal(shown().notification, true, 'the next scan shows its own toast');
+      api.test.cancelScanNotification();
+      // The scan ends, and the next one may show a toast again.
+      api.test.injectScanProgress(undefined);
+      api.test.injectScanProgress({ ...p, generation: 3 });
+      assert.equal(shown().notification, true);
+    } finally {
+      await reset();
+    }
+  });
+
+  it('clears every surface when the server stops mid-scan', async () => {
+    try {
+      await setSetting('general.showScanningProgress', 'all');
+      api.test.injectScanProgress(p);
+      assert.equal(shown().notification, true);
+      try {
+        await api.test.server.stop();
+        // No server is running, so no `clippings/status` can have done this:
+        // only `onStopped` and `clearProgress()` can.
+        assert.equal(api.test.server.running, false);
+        assert.deepEqual(surfaces(), [undefined, false, undefined]);
+        assert.equal(bar()?.visible, false, 'no scan is left to interrupt');
+      } finally {
+        await vscode.commands.executeCommand('clippings.restartServer');
+        await whenIdle(api);
+      }
+      assert.deepEqual(surfaces(), [undefined, false, undefined]);
+    } finally {
+      await reset();
+    }
   });
 });

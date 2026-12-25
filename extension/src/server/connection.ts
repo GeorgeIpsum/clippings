@@ -19,6 +19,7 @@ import {
   type ExportResult,
   type Position,
   type Range,
+  type ScanProgressParams,
   type Settings,
   type StatusParams,
   type StylesParams,
@@ -109,7 +110,9 @@ export class ServerConnection implements vscode.Disposable {
     treeChanged: new vscode.EventEmitter<TreeChangedParams>(),
     styles: new vscode.EventEmitter<StylesParams>(),
     decorations: new vscode.EventEmitter<DecorationsParams>(),
+    scanProgress: new vscode.EventEmitter<ScanProgressParams>(),
     running: new vscode.EventEmitter<void>(),
+    stopped: new vscode.EventEmitter<void>(),
     instance: new vscode.EventEmitter<string>(),
   };
   private instance: string | undefined;
@@ -117,10 +120,16 @@ export class ServerConnection implements vscode.Disposable {
   readonly onTreeChanged = this.emitters.treeChanged.event;
   readonly onStyles = this.emitters.styles.event;
   readonly onDecorations = this.emitters.decorations.event;
+  readonly onScanProgress = this.emitters.scanProgress.event;
   /** Fires with the notice when repeated crashes stop the automatic restarts. */
   readonly onGaveUp = this.emitters.gaveUp.event;
   /** Fires each time a server, new or restarted, is ready for requests. */
   readonly onRunning = this.emitters.running.event;
+  /**
+   * Fires when the current session is retired or its server stops running,
+   * so listeners drop state only a running server would have cleared.
+   */
+  readonly onStopped = this.emitters.stopped.event;
   /**
    * Fires before the first status of a new server instance, so listeners
    * discard their node, decoration and style state (spec 6.2).
@@ -300,6 +309,7 @@ export class ServerConnection implements vscode.Disposable {
     client.onNotification(m.TreeChanged, relay(this.emitters.treeChanged));
     client.onNotification(m.Styles, relay(this.emitters.styles));
     client.onNotification(m.Decorations, relay(this.emitters.decorations));
+    client.onNotification(m.ScanProgress, relay(this.emitters.scanProgress));
     client.onDidChangeState((e) => {
       clearTimeout(session.watchdog);
       // While starting, `start()` returns the client's own start promise. A
@@ -317,6 +327,7 @@ export class ServerConnection implements vscode.Disposable {
       }
       if (e.newState === State.StartFailed) startFailed('The server failed to start.');
       policy.setRunning(e.newState === State.Running);
+      if (e.oldState === State.Running && this.session === session) this.emitters.stopped.fire();
       if (e.newState === State.Running && this.session === session) this.onClientRunning(client);
     });
     this.session = session;
@@ -366,7 +377,10 @@ export class ServerConnection implements vscode.Disposable {
     session.retiring.abort();
     clearTimeout(session.watchdog);
     session.policy.abandon();
-    if (this.session === session) this.session = undefined;
+    if (this.session === session) {
+      this.session = undefined;
+      this.emitters.stopped.fire();
+    }
     const retired = (async () => {
       try {
         // Asks a running server to shut down; resolves at once for any other.
