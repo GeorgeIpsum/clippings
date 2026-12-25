@@ -23,6 +23,7 @@ pub mod problems;
 pub mod protocol;
 pub mod report;
 pub mod roots;
+pub mod scan_diagnostics;
 pub mod scanner;
 pub mod server;
 pub mod settings;
