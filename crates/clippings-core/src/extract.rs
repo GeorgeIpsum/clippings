@@ -57,19 +57,20 @@ pub fn extract(
             )
         }
     };
-    finish(p, window, tag, tag_range, right, syntax, false)
+    finish(p, window, tag, tag_range, right, syntax, None)
 }
 
 /// [`extract`] for a tag that is already found: `tag` is its byte range in
-/// `window`. `in_block` says the tag sits in a block comment opened on an
-/// earlier line, whose closer is stripped from the end of the line although
-/// no opener precedes the tag in the window.
+/// `window`. `open_block` is set when the tag sits in a block comment opened
+/// on an earlier line: it is the index of that pair in `syntax.block`, and
+/// that pair's closer is stripped from the end of the line although no opener
+/// precedes the tag in the window. The closer of another pair is label text.
 pub fn extract_at(
     p: &ScanPattern,
     window: &str,
     tag: (usize, usize),
     syntax: Option<&CommentSyntax>,
-    in_block: bool,
+    open_block: Option<usize>,
 ) -> Extracted {
     finish(
         p,
@@ -78,7 +79,7 @@ pub fn extract_at(
         Some(tag),
         &window[tag.1..],
         syntax,
-        in_block,
+        open_block,
     )
 }
 
@@ -90,13 +91,13 @@ fn finish(
     tag_range: Option<(usize, usize)>,
     right: &str,
     syntax: Option<&CommentSyntax>,
-    in_block: bool,
+    open_block: Option<usize>,
 ) -> Extracted {
     let mut right = right.trim().to_string();
     // A block comment opened before the tag closes at the end of the line.
     let opened_before = &window[..tag_range.map_or(0, |r| r.0)];
-    for (open, close) in syntax.map_or(&[][..], |s| &s.block) {
-        if in_block || opened_before.contains(open.as_str()) {
+    for (n, (open, close)) in syntax.map_or(&[][..], |s| &s.block).iter().enumerate() {
+        if open_block == Some(n) || opened_before.contains(open.as_str()) {
             if let Some(stripped) = right.strip_suffix(close.as_str()) {
                 right = stripped.trim_end().to_string();
             }
@@ -202,17 +203,39 @@ mod tests {
         .unwrap();
         let syntax = p.syntax.resolve("a.c", None);
         assert_eq!(
-            extract_at(&p, "* TODO done */", (2, 6), syntax, true).after,
+            extract_at(&p, "* TODO done */", (2, 6), syntax, Some(0)).after,
             "done"
         );
         assert_eq!(
-            extract_at(&p, "* TODO done */", (2, 6), syntax, false).after,
+            extract_at(&p, "* TODO done */", (2, 6), syntax, None).after,
             "done */"
         );
-        let e = extract_at(&p, "/* TODO done */", (3, 7), syntax, false);
+        let e = extract_at(&p, "/* TODO done */", (3, 7), syntax, None);
         assert_eq!(
             (e.tag.as_str(), e.tag_range, e.after.as_str()),
             ("TODO", Some((3, 7)), "done")
         );
+    }
+
+    #[test]
+    fn extract_at_strips_only_the_closer_of_the_open_block() {
+        let p = build(&CoreConfig {
+            comment_aware: true,
+            ..Default::default()
+        })
+        .unwrap();
+        for path in ["a.php", "a.vue"] {
+            let syntax = p.syntax.resolve(path, None).unwrap();
+            let pair = |open: &str| syntax.block.iter().position(|(o, _)| o == open);
+            let (c, html) = (pair("/*"), pair("<!--"));
+            assert!(c.is_some() && html.is_some(), "{path}");
+            let after =
+                |window: &str, open| extract_at(&p, window, (2, 6), Some(syntax), open).after;
+            // The closer of the other pair is ordinary text.
+            assert_eq!(after("* TODO keep <!-- slot -->", c), "keep <!-- slot -->");
+            assert_eq!(after("* TODO keep --> */", c), "keep -->");
+            assert_eq!(after("* TODO keep */ -->", html), "keep */");
+            assert_eq!(after("* TODO keep <!-- slot -->", html), "keep <!-- slot");
+        }
     }
 }

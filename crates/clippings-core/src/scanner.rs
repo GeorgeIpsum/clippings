@@ -1,7 +1,7 @@
 //! Scanning one file's contents into todos (spec section 5.5).
 
 use crate::comments::{is_markdown, strip_line_comment, CommentSyntax};
-use crate::detect::{accept_line, block_starts, Hit};
+use crate::detect::{accept_line, open_blocks, Hit};
 use crate::extract::{extract, extract_at};
 use crate::fs::Fs;
 use crate::model::{ExtraLine, Todo};
@@ -87,12 +87,13 @@ impl<'a> LazySyntax<'a> {
     }
 }
 
-/// A tag the comment path has already found: its byte range, and whether it
-/// sits in a block comment that an earlier line opened.
+/// A tag the comment path has already found: its byte range and, when it
+/// sits in a block comment that an earlier line opened, the index of that
+/// block's pair in the syntax.
 #[derive(Clone, Copy)]
 struct FoundTag {
     range: (usize, usize),
-    in_block: bool,
+    open_block: Option<usize>,
 }
 
 /// The todo for the match from `s` to `e` in `bytes`, which start at a line
@@ -129,7 +130,7 @@ fn todo_at(
     let ex = match tag {
         Some(t) => {
             let range = (to_str(t.range.0 - s), to_str(t.range.1 - s));
-            extract_at(p, text, range, syntax, t.in_block)
+            extract_at(p, text, range, syntax, t.open_block)
         }
         None => extract(p, text, to_str(e.min(win_end) - s), syntax),
     };
@@ -233,13 +234,14 @@ impl<'a> CommentJudge<'a> {
     }
 
     /// Judges one line, given with or without its terminator. `number` is
-    /// its 0-based line number; `in_block` says it starts inside a block comment.
-    fn line(&mut self, line: &[u8], number: u32, in_block: bool) {
+    /// its 0-based line number; `open_block` is the pair of the block comment
+    /// it starts inside, as an index in the syntax's block pairs.
+    fn line(&mut self, line: &[u8], number: u32, open_block: Option<usize>) {
         let detector = self.detector;
         self.hits.clear();
         accept_line(
             without_terminator(line),
-            in_block,
+            open_block.is_some(),
             self.syntax,
             self.markdown,
             &|l, at| detector.tag_at(l, at),
@@ -252,7 +254,7 @@ impl<'a> CommentJudge<'a> {
         for hit in &self.hits {
             let tag = FoundTag {
                 range: hit.tag,
-                in_block: hit.in_block,
+                open_block: open_block.filter(|_| hit.in_block),
             };
             self.todos.push(todo_at(
                 self.pattern,
@@ -312,7 +314,7 @@ impl Sink for StreamSink<'_> {
 
     fn matched(&mut self, _: &Searcher, m: &SinkMatch<'_>) -> Result<bool, io::Error> {
         for (line, number, _) in match_lines(m) {
-            self.judge.line(line, number, false);
+            self.judge.line(line, number, None);
         }
         Ok(true)
     }
@@ -331,9 +333,9 @@ fn comment_scan_text(s: &mut Searcher, mut judge: CommentJudge<'_>, text: &[u8])
         return Vec::new();
     }
     let starts: Vec<usize> = sink.lines.iter().map(|(range, _)| range.start).collect();
-    let in_block = block_starts(text, judge.syntax, &starts);
-    for ((range, number), in_block) in sink.lines.into_iter().zip(in_block) {
-        judge.line(&text[range], number, in_block);
+    let open = open_blocks(text, judge.syntax, &starts);
+    for ((range, number), open_block) in sink.lines.into_iter().zip(open) {
+        judge.line(&text[range], number, open_block);
     }
     judge.todos
 }
@@ -953,6 +955,19 @@ mod tests {
             "A.java"
         )
         .is_empty());
+    }
+
+    #[test]
+    fn a_continuation_line_keeps_the_closer_of_another_block_kind() {
+        let text = "<script>\n/*\n * TODO keep <!-- slot -->\n * FIXME both --> */\n</script>\n\
+                    <!--\n TODO markup */\n HACK ends -->\n";
+        for path in ["App.vue", "a.php"] {
+            assert_eq!(
+                afters(&scan(aware(), text, path)),
+                ["keep <!-- slot -->", "both -->", "markup */", "ends"],
+                "{path}"
+            );
+        }
     }
 
     #[test]

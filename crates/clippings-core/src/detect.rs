@@ -29,7 +29,20 @@ pub type TagAt<'a> = &'a dyn Fn(&[u8], usize) -> Option<usize>;
 /// closer after it does not open a block, and the first closer ends a block:
 /// nesting is not tracked.
 pub fn block_starts(text: &[u8], syntax: &CommentSyntax, line_starts: &[usize]) -> Vec<bool> {
-    let mut out = vec![false; line_starts.len()];
+    open_blocks(text, syntax, line_starts)
+        .into_iter()
+        .map(|open| open.is_some())
+        .collect()
+}
+
+/// [`block_starts`] that also names the block: for each line, the index in
+/// `syntax.block` of the pair that is open at the line start.
+pub fn open_blocks(
+    text: &[u8],
+    syntax: &CommentSyntax,
+    line_starts: &[usize],
+) -> Vec<Option<usize>> {
+    let mut out = vec![None; line_starts.len()];
     let any_opener = syntax
         .block
         .iter()
@@ -78,7 +91,7 @@ pub fn block_starts(text: &[u8], syntax: &CommentSyntax, line_starts: &[usize]) 
                     // A line that starts on the closer still starts inside the block.
                     let close_at = body + found;
                     while next < line_starts.len() && line_starts[next] <= close_at {
-                        out[next] = true;
+                        out[next] = Some(n);
                         next += 1;
                     }
                     i = close_at + close.len();

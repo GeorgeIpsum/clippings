@@ -375,12 +375,21 @@ impl Server {
         if !doc.admitted {
             return Vec::new();
         }
-        let path = doc
-            .path
+        scan_text(
+            &self.pattern,
+            doc.text.as_bytes(),
+            &Self::syntax_path(doc),
+            None,
+        )
+    }
+
+    /// The path that picks a document's comment syntax: the scan and
+    /// navigation must resolve the same one.
+    fn syntax_path(doc: &Document) -> String {
+        doc.path
             .as_ref()
             .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| doc.uri.clone());
-        scan_text(&self.pattern, doc.text.as_bytes(), &path, None)
+            .unwrap_or_else(|| doc.uri.clone())
     }
 
     /// Rescans an open buffer and feeds the index when auto-refresh is on or
@@ -864,7 +873,14 @@ impl Server {
             method::NAVIGATE => match Self::params::<p::NavigateParams>(r.params) {
                 Some(q) => {
                     let ranges = self.docs.get(&q.uri).and_then(|d| {
-                        navigate(d.text.as_bytes(), &self.pattern, &q.positions, q.direction)
+                        navigate(
+                            d.text.as_bytes(),
+                            &self.pattern,
+                            &Self::syntax_path(d),
+                            None,
+                            &q.positions,
+                            q.direction,
+                        )
                     });
                     ok(serde_json::to_value(p::NavigateResult { ranges }).unwrap())
                 }
