@@ -1,7 +1,8 @@
 // What the status bar item shows for a server status, the status bar cycle,
 // and one-time configuration notices (spec 5.14, 7.7). Pure.
 
-import type { StatusBarMode, StatusParams } from '../protocol';
+import type { ScanProgressMode, ScanProgressParams, StatusBarMode, StatusParams } from '../protocol';
+import { progressSurfaces, progressText } from './progress';
 
 export interface StatusBarView {
   text: string;
@@ -10,9 +11,20 @@ export interface StatusBarView {
   visible: boolean;
 }
 
-export function statusBarView(status: StatusParams): StatusBarView {
-  if (status.scanning) {
-    return { text: 'Clippings: Scanning...', tooltip: 'Click to interrupt scan', command: 'clippings.stopScan', visible: true };
+/** A running scan takes the item over only when `mode` puts progress in the status bar. */
+export function statusBarView(
+  status: StatusParams,
+  progress?: ScanProgressParams,
+  mode: ScanProgressMode = 'status bar',
+): StatusBarView {
+  if (status.scanning && progressSurfaces(mode).statusBar) {
+    const { count, path } = progress ? progressText(progress) : { count: null, path: null };
+    return {
+      text: count === null ? 'Clippings: Scanning...' : `Clippings: Scanning... ${count}`,
+      tooltip: path === null ? 'Click to interrupt scan' : `Scanning ${path}\nClick to interrupt scan`,
+      command: 'clippings.stopScan',
+      visible: true,
+    };
   }
   if (status.interrupted) {
     return { text: 'Clippings: Scanning interrupted.', tooltip: 'Click to restart', command: 'clippings.refresh', visible: true };

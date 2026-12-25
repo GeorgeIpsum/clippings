@@ -1,7 +1,7 @@
 // Settings only the client reads. They travel inside the configuration
 // object's groups, which the server ignores. Pure.
 
-import type { Settings } from '../protocol';
+import type { ScanProgressMode, Settings } from '../protocol';
 
 export interface Buttons {
   reveal: boolean;
@@ -49,4 +49,21 @@ export type ClickBehaviour = 'cycle' | 'reveal' | 'toggle highlights';
 export function statusBarClickBehaviour(settings: Settings): ClickBehaviour {
   const value = (settings.general as unknown as { statusBarClickBehaviour?: unknown }).statusBarClickBehaviour;
   return value === 'cycle' || value === 'toggle highlights' ? value : 'reveal';
+}
+
+/**
+ * Where scan progress shows. The server reads this one too, but only to tell
+ * `none` from the rest. Both take anything unknown as `status bar`.
+ */
+export function scanProgressMode(settings: Settings): ScanProgressMode {
+  const value: unknown = settings.general.showScanningProgress;
+  switch (value) {
+    case 'none':
+    case 'notification':
+    case 'tree':
+    case 'all':
+      return value;
+    default:
+      return 'status bar';
+  }
 }
