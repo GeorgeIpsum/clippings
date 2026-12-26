@@ -169,9 +169,11 @@ export class ServerConnection implements vscode.Disposable {
   /** What the scan diagnostics report about the server process. */
   get processInfo(): ServerProcessInfo {
     const { located } = this;
+    const child = this.session?.child;
     return {
       running: this.running,
-      pid: this.pid ?? null,
+      // A session that gave up after repeated crashes still holds its last, dead process.
+      pid: child && !hasExited(child) ? (child.pid ?? null) : null,
       binary: located
         ? {
             source: located.candidate.source,
@@ -558,13 +560,16 @@ function unlessAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T | 'c
   });
 }
 
+function hasExited(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
 /** Ends a server process that did not exit by itself: SIGTERM, then SIGKILL. */
 async function killProcess(child: ChildProcess | undefined): Promise<void> {
   // A process that never spawned has no ID and nothing to end.
   if (child?.pid === undefined) return;
-  const exited = () => child.exitCode !== null || child.signalCode !== null;
   for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
-    if (exited()) return;
+    if (hasExited(child)) return;
     let onExit: (() => void) | undefined;
     const exit = new Promise<void>((resolve) => child.once('exit', (onExit = () => resolve())));
     child.kill(signal);
