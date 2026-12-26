@@ -126,3 +126,38 @@ fn whole_word_on_a_long_non_ascii_line_within_twice_the_regex_time() {
     assert_eq!((regex_found, whole_found), (2, 1));
     assert!(whole < regex * 2.0, "{whole:.2} ms against {regex:.2} ms");
 }
+
+/// Going to the next todo searches the whole text at once. A regex whose tail
+/// could cross a line break must not make each whole-word check read on to
+/// the end of the text.
+#[test]
+#[ignore]
+fn whole_word_navigation_with_an_open_ended_regex_within_ten_times_the_regex_time() {
+    use clippings_core::config::CoreConfig;
+    use clippings_core::navigate::{navigate, Direction};
+    use clippings_core::position::Position;
+    let text = "// TODO mend this thing here soon please\n".repeat(4_000);
+    let time = |whole_word: bool| {
+        let cfg = CoreConfig {
+            regex: r"//\s*($TAGS)[^x]*".into(),
+            whole_word,
+            ..Default::default()
+        };
+        let p = pattern::build(&cfg).unwrap();
+        let cursor = [Position {
+            line: 3_000,
+            character: 5,
+        }];
+        let mut times = Vec::new();
+        for _ in 0..15 {
+            let start = Instant::now();
+            let hit = navigate(text.as_bytes(), &p, "a.ts", None, &cursor, Direction::Next);
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(hit.unwrap()[0].start.line, 3_001);
+        }
+        median(times)
+    };
+    let (regex, whole) = (time(false), time(true));
+    println!("next todo, 4,000 todo lines: {regex:.2} ms, whole-word {whole:.2} ms");
+    assert!(whole < regex * 10.0, "{whole:.2} ms against {regex:.2} ms");
+}

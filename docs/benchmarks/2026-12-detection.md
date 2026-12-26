@@ -134,6 +134,13 @@ meaning. On that file user CPU is now 5.7 ms in regex mode, 6.6 ms with
 `tests/perf.rs` guards it: on its 781 KB line whole-word took 137 ms before
 the change and 6 to 10 ms after, against 7 to 8 ms in regex mode.
 
+The check at a match stays on its line, as the search does. In the binary
+timed above it did not: with a custom regex whose tail could cross a line
+break, such as `//\s*($TAGS)[^x]*`, going to the next todo read the rest of the
+file for every match. On 4,000 todo lines that took 561 ms, and takes 0.9 ms
+since the fix, against 0.5 ms without whole-word. The scans above use the
+default regex, which has no such tail, and were not timed again.
+
 A long line with more than 16 rejected candidates in a row (`// TODOS`,
 `#BUGGY`) still falls back to the regex with `\b`. A custom regex that needs
 look-around keeps `\b` in the search too.

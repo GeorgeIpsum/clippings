@@ -8,6 +8,7 @@ use crate::CoreError;
 use grep_matcher::{Match, Matcher, NoCaptures, NoError};
 use grep_regex::{ErrorKind, RegexMatcher, RegexMatcherBuilder};
 use regex_automata::{meta, util::syntax, Anchored, Input};
+use regex_syntax::hir::{self, Hir, HirKind};
 use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
@@ -184,6 +185,43 @@ impl Matcher for FancyMatcher {
     }
 }
 
+/// Takes `\r` and `\n` out of the classes of a pattern, as grep-regex does in
+/// line mode, so that no match runs over the end of a line. Literals stay:
+/// grep-regex refuses a line-mode pattern that has a line break in one.
+fn without_line_terminators(hir: Hir) -> Hir {
+    match hir.into_kind() {
+        HirKind::Class(hir::Class::Unicode(mut class)) => {
+            class.difference(&hir::ClassUnicode::new(
+                ['\r', '\n'].map(|c| hir::ClassUnicodeRange::new(c, c)),
+            ));
+            Hir::class(hir::Class::Unicode(class))
+        }
+        HirKind::Class(hir::Class::Bytes(mut class)) => {
+            class.difference(&hir::ClassBytes::new(
+                [b'\r', b'\n'].map(|b| hir::ClassBytesRange::new(b, b)),
+            ));
+            Hir::class(hir::Class::Bytes(class))
+        }
+        HirKind::Repetition(mut r) => {
+            r.sub = Box::new(without_line_terminators(*r.sub));
+            Hir::repetition(r)
+        }
+        HirKind::Capture(mut c) => {
+            c.sub = Box::new(without_line_terminators(*c.sub));
+            Hir::capture(c)
+        }
+        HirKind::Concat(subs) => {
+            Hir::concat(subs.into_iter().map(without_line_terminators).collect())
+        }
+        HirKind::Alternation(subs) => {
+            Hir::alternation(subs.into_iter().map(without_line_terminators).collect())
+        }
+        HirKind::Empty => Hir::empty(),
+        HirKind::Literal(l) => Hir::literal(l.0),
+        HirKind::Look(l) => Hir::look(l),
+    }
+}
+
 /// A pattern tried at one offset of a text, seeing the text on both sides of
 /// it. This is the one check of a whole-word tag's boundaries: Unicode `\b`
 /// makes a search leave the fast engine at every non-ASCII byte, so it is
@@ -192,27 +230,30 @@ impl Matcher for FancyMatcher {
 struct PatternAt(meta::Regex);
 
 impl PatternAt {
-    /// Compiles `source` as [`grep_builder`] does, but for the line
-    /// terminators, which it may match.
-    fn new(cfg: &CoreConfig, source: &str) -> Result<PatternAt, CoreError> {
+    /// Compiles `source` as [`grep_builder`] does. In line mode a match
+    /// stays on its line, and so does the search for its end.
+    fn new(cfg: &CoreConfig, source: &str, multi_line: bool) -> Result<PatternAt, CoreError> {
+        let invalid = |e: String| CoreError::InvalidRegex(format!("tags: {e}"));
+        let syntax = syntax::Config::new()
+            .utf8(false)
+            .multi_line(true)
+            .case_insensitive(!cfg.regex_case_sensitive)
+            .dot_matches_new_line(dot_matches_new_line(cfg))
+            .crlf(true);
+        let mut hir = syntax::parse_with(source, &syntax).map_err(|e| invalid(e.to_string()))?;
+        if !multi_line {
+            hir = without_line_terminators(hir);
+        }
         meta::Regex::builder()
-            .syntax(
-                syntax::Config::new()
-                    .utf8(false)
-                    .multi_line(true)
-                    .case_insensitive(!cfg.regex_case_sensitive)
-                    .dot_matches_new_line(dot_matches_new_line(cfg))
-                    .crlf(true),
-            )
             .configure(
                 meta::Regex::config()
                     .utf8_empty(false)
                     // As in grep-regex, so that what compiles there does here.
                     .nfa_size_limit(Some(100 * (1 << 20))),
             )
-            .build(source)
+            .build_from_hir(&hir)
             .map(PatternAt)
-            .map_err(|e| CoreError::InvalidRegex(format!("tags: {e}")))
+            .map_err(|e| invalid(e.to_string()))
     }
 
     /// The end of the match that starts at `range.start` and ends within `range`.
@@ -242,24 +283,6 @@ pub struct WholeWordMatcher {
     at: PatternAt,
     /// The same as a search, for a line full of rejected candidates.
     exact: RegexMatcher,
-    /// A multi-line pattern may match a line terminator.
-    multi_line: bool,
-}
-
-impl WholeWordMatcher {
-    /// The end of the real match that starts at `start`, if there is one.
-    fn end_at(&self, haystack: &[u8], start: usize) -> Option<usize> {
-        let end = self.at.end(haystack, start..haystack.len())?;
-        if self.multi_line {
-            return Some(end);
-        }
-        // In line mode grep-regex takes `\r` and `\n` out of the pattern.
-        // A match that ran over one is tried again on what comes before it.
-        match memchr::memchr2(b'\r', b'\n', &haystack[start..end]) {
-            Some(i) => self.at.end(haystack, start..start + i),
-            None => Some(end),
-        }
-    }
 }
 
 impl Matcher for WholeWordMatcher {
@@ -273,7 +296,7 @@ impl Matcher for WholeWordMatcher {
                 return Ok(None);
             };
             let start = candidate.start();
-            if let Some(end) = self.end_at(haystack, start) {
+            if let Some(end) = self.at.end(haystack, start..haystack.len()) {
                 return Ok(Some(Match::new(start, end)));
             }
             // Only this start is ruled out: a match may begin inside the candidate.
@@ -417,7 +440,7 @@ impl CommentDetector {
             .build(&tag_alternation(tags, |_| false))
             .map_err(|e| CoreError::InvalidRegex(format!("tags: {e}")))?;
         let whole = tag_alternation(tags, |t| cfg.whole_word_for(t));
-        let at = PatternAt::new(cfg, &whole)?;
+        let at = PatternAt::new(cfg, &whole, multi_line)?;
         Ok(CommentDetector { candidates, at })
     }
 
@@ -488,9 +511,8 @@ fn whole_word_matcher(
     // `exact` alone would give the same matches.
     Some(WholeWordMatcher {
         candidates: grep_builder(cfg, multi_line).build(&bare).ok()?,
-        at: PatternAt::new(cfg, source).ok()?,
+        at: PatternAt::new(cfg, source, multi_line).ok()?,
         exact: exact.clone(),
-        multi_line,
     })
 }
 
@@ -763,6 +785,8 @@ mod tests {
             r".*?($TAGS).*",
             r"^\W*($TAGS)$",
             r"($TAGS)[^x]*",
+            r"//\s*($TAGS)[\s\S]*",
+            r"($TAGS)(?-u:[^x])*?$",
             r"\A($TAGS)",
             r"(//)\s*($TAGS).*(\n\s*//\s{2,}.*)*",
         ];
@@ -799,6 +823,34 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_whole_word_check_stays_on_its_line() {
+        // The check at a candidate's start must not read on past the line
+        // for a tail that could: `find_iter` on a whole text would then
+        // read the rest of the text for every match.
+        let text = b"// TODO a\r\n// TODO b\n// x";
+        for tail in [r"[^x]*", r"[\s\S]*", r"(?-u:[^x])*", r"(\s|\w|/)*"] {
+            let mut cfg = CoreConfig {
+                regex: format!(r"//\s*($TAGS){tail}"),
+                whole_word: true,
+                ..Default::default()
+            };
+            let p = build(&cfg).unwrap();
+            let PatternMatcher::WholeWord(m) = &p.matcher else {
+                panic!("{tail}: no whole-word matcher");
+            };
+            assert_eq!(m.at.end(text, 0..text.len()), Some(9), "{tail}");
+            assert_eq!(m.at.end(text, 11..text.len()), Some(20), "{tail}");
+            // A multi-line pattern does cross lines.
+            cfg.enable_multi_line = true;
+            let p = build(&cfg).unwrap();
+            let PatternMatcher::WholeWord(m) = &p.matcher else {
+                panic!("{tail}: no whole-word matcher");
+            };
+            assert!(m.at.end(text, 0..text.len()) > Some(20), "{tail}");
         }
     }
 
