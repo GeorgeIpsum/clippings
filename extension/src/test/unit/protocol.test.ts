@@ -48,8 +48,8 @@ describe('protocol mirror against the real server', function () {
     server = new LspProcess();
     const settings = buildConfiguration({
       groups: {
-        general: {},
-        highlights: { customHighlight: { TODO: { gutterIcon: true } } },
+        general: { problems: 'workspace' },
+        highlights: { customHighlight: { TODO: { gutterIcon: true, problemSeverity: 'warning' } } },
         filtering: {},
         tree: {},
         regex: {},
@@ -89,6 +89,21 @@ describe('protocol mirror against the real server', function () {
     const root = result.nodes.find((n) => n.contextValue === 'folder');
     assert.ok(root, 'a workspace root node');
     assert.deepEqual(root.icon, { kind: 'codicon', name: 'window', colour: null });
+  });
+
+  it('publishes standard diagnostics for the problems settings', async () => {
+    const sent = await server.waitFor((m) => {
+      const p = m.params as { uri?: string; version?: number } | undefined;
+      return m.method === 'textDocument/publishDiagnostics' && !!p?.uri?.endsWith('/a.ts') && p.version === undefined;
+    });
+    const params = sent.params as { diagnostics: Record<string, unknown>[] };
+    assert.deepEqual(keys(params), ['diagnostics', 'uri']);
+    assert.equal(params.diagnostics.length, 2);
+    for (const d of params.diagnostics) assert.deepEqual(keys(d), ['code', 'message', 'range', 'severity', 'source']);
+    assert.deepEqual(
+      params.diagnostics.map((d) => [d['code'], d['severity'], d['message'], d['source']]),
+      [['TODO', 2, 'first', 'Clippings'], ['FIXME', 3, 'second', 'Clippings']],
+    );
   });
 
   it('styles and decorations carry their fields and tagged colours', async () => {

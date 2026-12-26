@@ -4,10 +4,13 @@
 use clippings_core::decorations::decorate;
 use clippings_core::index::{EffectiveFile, SourcedTodo};
 use clippings_core::pattern;
+use clippings_core::problems::{diagnostics, fingerprint};
 use clippings_core::scanner::scan_text;
 use clippings_core::settings::Settings;
+use clippings_core::uri::file_uri;
 use clippings_core::view::delta::delta;
 use clippings_core::view::render::View;
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -190,4 +193,36 @@ fn whole_word_navigation_with_an_open_ended_regex_within_ten_times_the_regex_tim
     let (regex, whole) = (time(false), time(true));
     println!("next todo, 4,000 todo lines: {regex:.2} ms, whole-word {whole:.2} ms");
     assert!(whole < regex * 10.0, "{whole:.2} ms against {regex:.2} ms");
+}
+
+#[test]
+#[ignore]
+fn problems_pass_for_10k_todos_in_1000_files_under_10ms() {
+    let s = Settings::default();
+    let p = pattern::build(&s.core()).unwrap();
+    // 1,000 files x 10 todos in 50 folders.
+    let text: String = (0..10)
+        .map(|i| format!("code();\n// TODO item {i}\n"))
+        .collect();
+    let todos = scan_text(&p, text.as_bytes(), "a.ts", None);
+    assert_eq!(todos.len(), 10);
+    let paths: Vec<PathBuf> = (0..1000)
+        .map(|i| PathBuf::from(format!("/w/d{}/f{i}.ts", i % 50)))
+        .collect();
+    let recorded: BTreeMap<String, u64> = paths
+        .iter()
+        .map(|path| (file_uri(path), fingerprint(&diagnostics(&todos, &s))))
+        .collect();
+    let mut times = Vec::new();
+    for _ in 0..15 {
+        let start = Instant::now();
+        for path in &paths {
+            let uri = file_uri(path);
+            assert_eq!(recorded[&uri], fingerprint(&diagnostics(&todos, &s)));
+        }
+        times.push(start.elapsed().as_secs_f64() * 1000.0);
+    }
+    let m = median(times);
+    println!("problems pass, 10,000 todos unchanged: {m:.2} ms");
+    assert!(m < 10.0, "{m:.2} ms");
 }

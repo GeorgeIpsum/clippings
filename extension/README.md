@@ -8,6 +8,7 @@ A Rust language server does the scanning, indexing and tree building in its own 
 
 - A **TODOs** view in the activity bar, as a tree of folders and files, a flat list of files, or tags only. Group by tag or sub-tag, filter by text, and hide or show only a folder.
 - **Highlights** for tags in the editor, with custom colours, icons, gutter icons and overview ruler marks per tag.
+- **Problems panel** entries: todos can show in the Problems panel, as a squiggle under the tag and in Go to Next Problem (F8), with a severity per tag. Off by default.
 - A **status bar** count: the total, per tag, the top three tags, or the current file.
 - **Scan modes**: the whole workspace and open files, the workspace only, open files only, or the current file only.
 - **File watching**: changes on disk update the tree as they happen, including changes made outside the editor.
@@ -39,10 +40,13 @@ The most used settings:
 | `clippings.filtering.builtInExcludes` | 25 build and dependency folders | folder names never scanned |
 | `clippings.tree.scanMode` | `workspace` | which files to scan |
 | `clippings.general.statusBar` | `none` | what the status bar shows |
+| `clippings.general.problems` | `none` | show todos in the Problems panel: `open files` or `workspace` |
 | `clippings.server.path` | empty | a server binary to use instead of the bundled one |
 | `clippings.server.logLevel` | `info` | the server's log level in the Clippings output channel |
 
 Every setting is described in the Settings editor under **Extensions > Clippings**.
+
+To list todos in the Problems panel, set `clippings.general.problems` to `open files` or `workspace`. Every todo is an information entry unless its tag has a `problemSeverity` (`error`, `warning`, `information`, `hint` or `none`) in `clippings.highlights.customHighlight` or `clippings.highlights.defaultHighlight`. `hint` shows only in the editor, and `none` leaves the tag out. In `workspace` scope, unopened files are listed up to 5,000 todos.
 
 ### Comment-aware detection
 

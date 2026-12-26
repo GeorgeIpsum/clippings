@@ -682,6 +682,22 @@
             "markdownDescription": "Show a badge in the activity bar indicating the total number of TODOs",
             "type": "boolean",
             "scope": "window"
+          },
+          "clippings.general.problems": {
+            "default": "none",
+            "enum": [
+              "none",
+              "open files",
+              "workspace"
+            ],
+            "markdownDescription": "Show todos in the Problems panel. `open files` covers open editors; `workspace` adds every scanned file. Severity is set per tag with `problemSeverity` in `clippings.highlights.customHighlight` and `clippings.highlights.defaultHighlight`.",
+            "markdownEnumDescriptions": [
+              "Do not show todos in the Problems panel",
+              "Show the todos of open editors",
+              "Show the todos of open editors and of every scanned file, up to 5000 in unopened files"
+            ],
+            "type": "string",
+            "scope": "window"
           }
         }
       },
@@ -787,6 +803,17 @@
                 },
                 "hideFromActivityBar": {
                   "type": "boolean"
+                },
+                "problemSeverity": {
+                  "type": "string",
+                  "enum": [
+                    "error",
+                    "warning",
+                    "information",
+                    "hint",
+                    "none"
+                  ],
+                  "description": "Severity in the Problems panel when clippings.general.problems is on. Default: information. hint shows only in the editor, because VS Code does not list hints in the Problems panel. none leaves the tag out."
                 }
               }
             },
@@ -868,6 +895,17 @@
               },
               "hideFromActivityBar": {
                 "type": "boolean"
+              },
+              "problemSeverity": {
+                "type": "string",
+                "enum": [
+                  "error",
+                  "warning",
+                  "information",
+                  "hint",
+                  "none"
+                ],
+                "description": "Severity in the Problems panel when clippings.general.problems is on. Default: information. hint shows only in the editor, because VS Code does not list hints in the Problems panel. none leaves the tag out."
               }
             },
             "scope": "window"

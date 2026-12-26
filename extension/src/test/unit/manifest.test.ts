@@ -70,15 +70,36 @@ describe('manifest', () => {
     }
   });
 
-  it('declares 71 settings, all window scoped except server.path', () => {
+  it('declares 72 settings, all window scoped except server.path', () => {
     const keys = Object.keys(settings);
-    assert.equal(keys.length, 71);
+    assert.equal(keys.length, 72);
     for (const key of keys) {
       assert.ok(key.startsWith('clippings.'), key);
       const expected = key === 'clippings.server.path' ? 'machine-overridable' : 'window';
       assert.equal(settings[key]?.scope, expected, key);
     }
     assert.equal((settings['clippings.filtering.builtInExcludes']?.default as string[]).length, 25);
+  });
+
+  it('declares the problems setting and one severity enum for both highlight settings', () => {
+    const problems = settings['clippings.general.problems'] as Setting & { enum: string[] };
+    assert.equal(problems.default, 'none');
+    assert.deepEqual(problems.enum, ['none', 'open files', 'workspace']);
+    const five = ['error', 'warning', 'information', 'hint', 'none'];
+    const custom = settings['clippings.highlights.customHighlight'] as unknown as {
+      default: Record<string, Record<string, unknown>>;
+      additionalProperties: { properties: Record<string, { enum?: string[]; description?: string }> };
+    };
+    const fallback = settings['clippings.highlights.defaultHighlight'] as unknown as {
+      default: Record<string, unknown>;
+      properties: Record<string, { enum?: string[]; description?: string }>;
+    };
+    assert.deepEqual(custom.additionalProperties.properties['problemSeverity']?.enum, five);
+    assert.deepEqual(fallback.properties['problemSeverity'], custom.additionalProperties.properties['problemSeverity']);
+    assert.match(custom.additionalProperties.properties['problemSeverity']?.description ?? '', /hint/);
+    // No shipped tag carries a severity.
+    for (const attrs of Object.values(custom.default)) assert.ok(!('problemSeverity' in attrs));
+    assert.deepEqual(fallback.default, {});
   });
 
   it('declares the two single-button settings, off by default, after the buttons they mirror', () => {

@@ -37,6 +37,18 @@ pub enum StatusBarMode {
     CurrentFile,
 }
 
+/// Which files' todos are listed in the Problems panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum ProblemsScope {
+    #[default]
+    #[serde(rename = "none")]
+    None,
+    #[serde(rename = "open files")]
+    OpenFiles,
+    #[serde(rename = "workspace")]
+    Workspace,
+}
+
 /// Per-tag highlight attributes (`customHighlight.<key>` and `defaultHighlight`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -62,6 +74,9 @@ pub struct Attributes {
     pub hide_from_tree: Option<bool>,
     pub hide_from_status_bar: Option<bool>,
     pub hide_from_activity_bar: Option<bool>,
+    /// `error`, `warning`, `information`, `hint` or `none`. A string, so a
+    /// misspelt value is a warning and not an unreadable configuration.
+    pub problem_severity: Option<String>,
 }
 
 fn icon(name: &str) -> Attributes {
@@ -85,6 +100,7 @@ pub struct General {
     pub tag_groups: BTreeMap<String, Vec<String>>,
     pub tags: Vec<String>,
     pub show_activity_bar_badge: bool,
+    pub problems: ProblemsScope,
 }
 
 impl Default for General {
@@ -103,6 +119,7 @@ impl Default for General {
             tag_groups: BTreeMap::new(),
             tags: DEFAULT_TAGS.map(String::from).to_vec(),
             show_activity_bar_badge: false,
+            problems: ProblemsScope::None,
         }
     }
 }
@@ -327,11 +344,13 @@ pub struct Changes {
     pub timers: bool,
     /// The view mode or grouping changed, so the whole tree is replaced.
     pub view_mode: bool,
+    /// `general.problems` changed. A severity change sets `styles` and `view`.
+    pub problems: bool,
 }
 
 impl Changes {
     pub fn any(&self) -> bool {
-        self.rescan || self.styles || self.view || self.status || self.timers
+        self.rescan || self.styles || self.view || self.status || self.timers || self.problems
     }
 }
 
@@ -466,6 +485,7 @@ impl Settings {
             != self.general.automatic_git_refresh_interval
             || old.general.periodic_refresh_interval != self.general.periodic_refresh_interval;
         c.view_mode = old.view() != self.view() || old.tree.scan_mode != self.tree.scan_mode;
+        c.problems = old.general.problems != self.general.problems;
         c
     }
 }
@@ -629,5 +649,69 @@ mod tests {
             let c = s.changes_from(&base);
             assert!(c.rescan && c.styles && c.view && c.status, "edit {i}");
         }
+    }
+
+    #[test]
+    fn problems_settings_deserialize_from_the_client_shape() {
+        let s: Settings = serde_json::from_str(
+            r#"{"general":{"problems":"open files"},
+                "highlights":{"customHighlight":{"TODO":{"problemSeverity":"warning"}},
+                              "defaultHighlight":{"problemSeverity":"fatal"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(s.general.problems, ProblemsScope::OpenFiles);
+        assert_eq!(
+            s.custom("TODO").unwrap().problem_severity.as_deref(),
+            Some("warning")
+        );
+        // A loose string: a misspelt value is kept, and reported later as a warning.
+        assert_eq!(
+            s.highlights.default_highlight.problem_severity.as_deref(),
+            Some("fatal")
+        );
+
+        let d = Settings::default();
+        assert_eq!(d.general.problems, ProblemsScope::None);
+        assert_eq!(d.highlights.default_highlight.problem_severity, None);
+        assert!(d
+            .highlights
+            .custom_highlight
+            .values()
+            .all(|a| a.problem_severity.is_none()));
+
+        let workspace: Settings =
+            serde_json::from_str(r#"{"general":{"problems":"workspace"}}"#).unwrap();
+        assert_eq!(workspace.general.problems, ProblemsScope::Workspace);
+        assert!(
+            serde_json::from_str::<Settings>(r#"{"general":{"problems":"everything"}}"#).is_err()
+        );
+        assert!(serde_json::from_str::<Settings>(
+            r#"{"highlights":{"customHighlight":{"TODO":{"problemSeverity":3}}}}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn problems_change_classification() {
+        let base = Settings::default();
+        let mut s = base.clone();
+        s.general.problems = ProblemsScope::Workspace;
+        let c = s.changes_from(&base);
+        assert!(c.problems && c.any());
+        assert!(!c.rescan && !c.styles && !c.view && !c.status && !c.timers);
+
+        let mut s = base.clone();
+        s.highlights
+            .custom_highlight
+            .get_mut("BUG")
+            .unwrap()
+            .problem_severity = Some("error".into());
+        let c = s.changes_from(&base);
+        assert!(!c.problems && c.styles && c.view && !c.rescan);
+
+        let mut s = base.clone();
+        s.highlights.default_highlight.problem_severity = Some("hint".into());
+        let c = s.changes_from(&base);
+        assert!(!c.problems && c.styles && c.view && !c.rescan);
     }
 }

@@ -16,13 +16,14 @@ use crate::index::{BufferEntry, EffectiveContext, Index};
 use crate::labels::unexpected_placeholder;
 use crate::navigate::navigate;
 use crate::pattern::{self, ScanPattern};
+use crate::problems::{cap_warning, diagnostics, fingerprint, severity_warnings, WORKSPACE_CAP};
 use crate::protocol::{self as p, method, FileEvent, InitializeParams, StatusParams};
 use crate::roots::{resolve_roots, walked_roots, Roots};
 use crate::scanner::{scan_file, scan_text};
-use crate::settings::{Settings, StatusBarMode};
+use crate::settings::{ProblemsScope, Settings, StatusBarMode};
 use crate::status::summarize;
 use crate::styles::{colour_warnings, Resolver};
-use crate::uri::{scheme, uri_to_path};
+use crate::uri::{file_uri, percent_decode, scheme, uri_to_path};
 use crate::view::delta::delta;
 use crate::view::export::{export_content, export_path};
 use crate::view::render::View;
@@ -60,6 +61,28 @@ pub enum Work {
     },
     /// Events from the notify fallback; `None` means the watcher failed.
     Files(Option<Vec<FileEvent>>),
+}
+
+/// What was last published for a URI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Published {
+    fingerprint: u64,
+    /// Built from an open document, not from a file on disk.
+    from_document: bool,
+}
+
+/// What a workspace pass decided, before anything is sent.
+struct ProblemsPass {
+    /// Every URI that keeps or gets diagnostics.
+    wanted: BTreeMap<String, Published>,
+    /// The lists of unopened files to send: those that differ from what the
+    /// client holds, in path order, then those a clear would wipe.
+    changed: Vec<(String, Vec<p::Diagnostic>)>,
+    /// Open documents whose list a clear would wipe.
+    resend: Vec<String>,
+    capped: bool,
+    /// The first file the cap left out.
+    cut: Option<PathBuf>,
 }
 
 pub struct Server {
@@ -109,6 +132,14 @@ pub struct Server {
     work_tx: Sender<Work>,
     pub work_rx: Receiver<Work>,
     last_status: Option<StatusParams>,
+    /// The diagnostics the client holds, by the URI they were published for.
+    problems: BTreeMap<String, Published>,
+    problems_due: Option<Instant>,
+    /// The cap is leaving unopened files out.
+    problems_capped: bool,
+    /// The index was dropped and its walk has not landed: unopened files
+    /// keep what is published for them.
+    problems_hold: bool,
     /// Why the last `clippings/configure` payload could not be read.
     config_warning: Option<String>,
     /// Problems in `languages.customPatterns`, from the current
@@ -125,6 +156,12 @@ fn instance_id() -> String {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     format!("{:x}-{:x}", std::process::id(), nanos)
+}
+
+/// Equal for any two URIs that VS Code may file under one diagnostics entry:
+/// it ignores the case of a path on macOS and Windows.
+fn case_key(uri: &str) -> String {
+    percent_decode(uri).to_lowercase()
 }
 
 /// Runs a per-document computation, logging a panic and returning `None`
@@ -222,6 +259,10 @@ impl Server {
             work_tx,
             work_rx,
             last_status: None,
+            problems: BTreeMap::new(),
+            problems_due: None,
+            problems_capped: false,
+            problems_hold: false,
             config_warning: None,
             syntax_warnings: Vec::new(),
             comment_aware_ignored: false,
@@ -234,6 +275,17 @@ impl Server {
         let _ = self
             .out
             .send(Notification::new(method.to_string(), params).into());
+    }
+
+    fn publish(&self, uri: &str, version: Option<i32>, diagnostics: Vec<p::Diagnostic>) {
+        self.send_notification(
+            method::PUBLISH_DIAGNOSTICS,
+            p::PublishDiagnosticsParams {
+                uri: uri.to_string(),
+                version,
+                diagnostics,
+            },
+        );
     }
 
     fn send_request(&mut self, method: &str, params: impl Serialize) {
@@ -382,6 +434,20 @@ impl Server {
         self.whole_tree |= whole_tree;
         let due = now + VIEW_DELAY;
         self.view_due = Some(self.view_due.map_or(due, |d| d.min(due)));
+        self.schedule_problems(now);
+    }
+
+    /// Arms the workspace pass, unless problems are off and there is nothing
+    /// left to clear.
+    fn schedule_problems(&mut self, now: Instant) {
+        if self.settings.general.problems == ProblemsScope::None
+            && self.problems.is_empty()
+            && !self.problems_capped
+        {
+            return;
+        }
+        let due = now + VIEW_DELAY;
+        self.problems_due = Some(self.problems_due.map_or(due, |d| d.min(due)));
     }
 
     fn buffer_admitted(&self, uri: &str, path: Option<&Path>) -> bool {
@@ -644,6 +710,10 @@ impl Server {
         let active_path = self.active_uri.as_deref().and_then(uri_to_path);
         let summary = summarize(&self.view, &self.settings, active_path.as_deref());
         let mut warnings = colour_warnings(&self.settings);
+        warnings.extend(severity_warnings(&self.settings));
+        if self.problems_capped {
+            warnings.push(cap_warning());
+        }
         warnings.extend(self.config_warning.clone());
         warnings.extend(self.syntax_warnings.iter().cloned());
         let bad: Vec<String> = [
@@ -682,24 +752,31 @@ impl Server {
         let computed = guarded(uri, "decoration", || {
             // The buffer scan of this version, when there is one.
             let fresh = (doc.scanned != Some(doc.version)).then(|| self.scan_document(doc));
+            let todos = fresh.as_deref().unwrap_or(&doc.todos);
             let ranges = if doc.admitted {
-                let todos = fresh.as_deref().unwrap_or(&doc.todos);
                 decorate(doc.text.as_bytes(), todos, &self.settings, &self.pattern)
             } else {
                 BTreeMap::new()
             };
+            let diags = (self.settings.general.problems != ProblemsScope::None).then(|| {
+                if doc.admitted {
+                    diagnostics(todos, &self.settings)
+                } else {
+                    Vec::new()
+                }
+            });
             let resolver = Resolver::new(&self.settings);
             let new_styles: BTreeMap<String, _> = ranges
                 .keys()
                 .filter(|k| !self.sent_styles.contains(*k))
                 .map(|k| (k.clone(), resolver.style(k)))
                 .collect();
-            (fresh, ranges, new_styles)
+            (fresh, ranges, new_styles, diags)
         });
-        let Some((fresh, ranges, new_styles)) = computed else {
+        let Some((fresh, ranges, new_styles, diags)) = computed else {
             return;
         };
-        let (doc_uri, version) = (doc.uri.clone(), doc.version);
+        let (doc_uri, version, admitted) = (doc.uri.clone(), doc.version, doc.admitted);
         if let (Some(todos), Some(d)) = (fresh, self.docs.get_mut(uri)) {
             d.todos = todos;
             d.scanned = Some(d.version);
@@ -724,6 +801,201 @@ impl Server {
                 ranges,
             },
         );
+        if let Some(diags) = diags {
+            self.publish_document(uri, version, admitted, diags);
+        }
+    }
+
+    /// Publishes an open document's diagnostics when they differ from what
+    /// the client holds for its URI.
+    fn publish_document(
+        &mut self,
+        uri: &str,
+        version: i32,
+        admitted: bool,
+        diags: Vec<p::Diagnostic>,
+    ) {
+        let entry = self.problems.get(uri).copied();
+        if diags.is_empty() {
+            // The disk result of a document that is not admitted stays listed.
+            if entry.is_some_and(|e| admitted || e.from_document) {
+                self.publish(uri, Some(version), diags);
+                self.problems.remove(uri);
+            }
+            return;
+        }
+        // An equal list from disk is taken over without sending it again.
+        let fingerprint = fingerprint(&diags);
+        if entry.map(|e| e.fingerprint) != Some(fingerprint) {
+            self.publish(uri, Some(version), diags);
+        }
+        self.problems.insert(
+            uri.to_string(),
+            Published {
+                fingerprint,
+                from_document: true,
+            },
+        );
+    }
+
+    /// Decides what the client should hold for every URI (problems panel
+    /// spec section 3.1). Open documents keep what the document pass
+    /// published; unopened files come from the index, up to the cap.
+    fn problems_pass(&self) -> ProblemsPass {
+        #[cfg(test)]
+        tests::maybe_panic("problems pass");
+        let mut pass = ProblemsPass {
+            wanted: BTreeMap::new(),
+            changed: Vec::new(),
+            resend: Vec::new(),
+            capped: false,
+            cut: None,
+        };
+        let scope = self.settings.general.problems;
+        if scope == ProblemsScope::None {
+            return pass;
+        }
+        // While the index refills after a recovery, unopened files keep
+        // what they have.
+        let hold = self.problems_hold && scope == ProblemsScope::Workspace;
+        for (uri, entry) in &self.problems {
+            let keep = if entry.from_document {
+                self.docs.get(uri).is_some_and(|d| d.admitted)
+            } else {
+                hold
+            };
+            if keep {
+                pass.wanted.insert(uri.clone(), *entry);
+            }
+        }
+        if hold {
+            pass.capped = self.problems_capped;
+        }
+        if hold || scope != ProblemsScope::Workspace {
+            return pass;
+        }
+        let uris = self.docs.uris();
+        let open_paths: HashSet<&Path> = uris
+            .iter()
+            .filter_map(|u| self.docs.get(u))
+            .filter(|d| d.admitted)
+            .filter_map(|d| d.path.as_deref())
+            .collect();
+        let mut count = 0;
+        for (path, todos) in self.index.disk_entries() {
+            if open_paths.contains(path) || !self.walked.iter().any(|r| path.starts_with(r)) {
+                continue;
+            }
+            let diags = diagnostics(todos, &self.settings);
+            if diags.is_empty() {
+                continue;
+            }
+            if count + diags.len() > WORKSPACE_CAP {
+                pass.capped = true;
+                pass.cut = Some(path.to_path_buf());
+                break;
+            }
+            count += diags.len();
+            let uri = file_uri(path);
+            let fingerprint = fingerprint(&diags);
+            if self.problems.get(&uri).map(|e| e.fingerprint) != Some(fingerprint) {
+                pass.changed.push((uri.clone(), diags));
+            }
+            pass.wanted.insert(
+                uri,
+                Published {
+                    fingerprint,
+                    from_document: false,
+                },
+            );
+        }
+        pass
+    }
+
+    /// Clearing a URI also drops the client's list for a wanted URI that
+    /// differs only in case, so that list is sent again although it did not
+    /// change. Where case matters this only repeats a message.
+    fn resend_wiped(&self, pass: &mut ProblemsPass) {
+        let cleared: HashSet<String> = self
+            .problems
+            .keys()
+            .filter(|u| !pass.wanted.contains_key(*u))
+            .map(|u| case_key(u))
+            .collect();
+        if cleared.is_empty() {
+            return;
+        }
+        let mut wiped: HashSet<String> = pass
+            .wanted
+            .keys()
+            .filter(|u| cleared.contains(&case_key(u)))
+            .cloned()
+            .collect();
+        for (uri, _) in &pass.changed {
+            wiped.remove(uri);
+        }
+        if wiped.is_empty() {
+            return;
+        }
+        // The index is not read while it refills after a recovery.
+        if !self.problems_hold {
+            for (path, todos) in self.index.disk_entries() {
+                let uri = file_uri(path);
+                let from_disk = pass.wanted.get(&uri).is_some_and(|e| !e.from_document);
+                if from_disk && wiped.remove(&uri) {
+                    pass.changed.push((uri, diagnostics(todos, &self.settings)));
+                }
+            }
+        }
+        // The rest is sent by the next document pass, or by the pass after
+        // the walk. The entry stays, with a fingerprint that cannot match,
+        // so that a list that became empty is still cleared.
+        for uri in wiped {
+            if let Some(entry) = pass.wanted.get_mut(&uri) {
+                entry.fingerprint = !entry.fingerprint;
+                if entry.from_document {
+                    pass.resend.push(uri);
+                }
+            }
+        }
+    }
+
+    /// The workspace pass: clears every URI that should no longer have
+    /// diagnostics, then publishes what changed for unopened files. The
+    /// clears go first because one may drop the list of a URI that differs
+    /// only in case.
+    fn sync_problems(&mut self, now: Instant) {
+        let computed = catch_unwind(AssertUnwindSafe(|| {
+            let mut pass = self.problems_pass();
+            self.resend_wiped(&mut pass);
+            pass
+        }));
+        let Ok(pass) = computed else {
+            tracing::error!("problems pass panicked; keeping the published diagnostics");
+            return;
+        };
+        for uri in self.problems.keys() {
+            if !pass.wanted.contains_key(uri) {
+                self.publish(uri, None, Vec::new());
+            }
+        }
+        for (uri, diags) in pass.changed {
+            self.publish(&uri, None, diags);
+        }
+        for uri in pass.resend {
+            self.decorations_due.insert(uri, now);
+        }
+        self.problems = pass.wanted;
+        if pass.capped != self.problems_capped {
+            self.problems_capped = pass.capped;
+            if let Some(path) = pass.cut {
+                tracing::info!(
+                    "Problems panel: over {WORKSPACE_CAP} todos in unopened files; left out from {}",
+                    path.display()
+                );
+            }
+            self.send_status();
+        }
     }
 
     fn configure(&mut self, new: Settings, now: Instant) {
@@ -752,6 +1024,12 @@ impl Server {
             for uri in self.docs.uris() {
                 self.decorations_due.insert(uri, now);
             }
+        }
+        if changes.problems {
+            for uri in self.docs.uris() {
+                self.decorations_due.insert(uri, now);
+            }
+            self.schedule_problems(now);
         }
         if changes.view {
             self.schedule_view(now, changes.view_mode);
@@ -792,6 +1070,9 @@ impl Server {
                 });
                 self.rescan_buffer(&uri, now, false);
                 self.decorations_due.insert(uri, now);
+                // The view is not rebuilt with auto-refresh off, but the
+                // file's disk result must leave the Problems panel.
+                self.schedule_problems(now);
             }
             method::DID_CHANGE => {
                 let Some(params) = Self::params::<p::DidChangeParams>(n.params) else {
@@ -975,6 +1256,7 @@ impl Server {
                     }
                     Err(e) => self.walk_error = Some(e),
                 }
+                self.problems_hold = false;
                 self.schedule_view(now, false);
                 self.send_status();
             }
@@ -1008,6 +1290,7 @@ impl Server {
     pub fn next_deadline(&self) -> Option<Instant> {
         [
             self.view_due,
+            self.problems_due,
             self.events_due,
             self.git_due,
             self.periodic_due,
@@ -1067,6 +1350,10 @@ impl Server {
             self.view_due = None;
             self.rebuild_view();
         }
+        if self.problems_due.is_some_and(|d| d <= now) {
+            self.problems_due = None;
+            self.sync_problems(now);
+        }
     }
 
     /// After a panic in a handler: the index may be half-updated, so drop it
@@ -1082,6 +1369,7 @@ impl Server {
             }
         }
         self.full_rescan();
+        self.problems_hold = true;
         self.schedule_view(now, true);
     }
 }
