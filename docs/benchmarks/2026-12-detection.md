@@ -10,12 +10,22 @@ ratios carry several percent of noise. Measure again on an idle machine before
 relying on them. User CPU time is given next to wall time because it is less
 sensitive to load.
 
+**The timed commit is `18f9b69`, not the final code.** Later commits on the
+branch changed scan code, and the scans were not timed again:
+
+- `227dd8f`: the whole-word check at a match stays on its line.
+- `bba2094`: the comment lexer goes on behind markers that are probably not
+  comments, and SQL, Terraform and `.m` files know more comment kinds. This can
+  also change the comment-aware todo counts below.
+- `5655f82`: navigation in an open document only; a cold scan does not run it.
+
 ## Machine
 
 - CPU: Apple M4 Pro, 14 cores (`sysctl -n machdep.cpu.brand_string hw.ncpu`)
 - OS: macOS 15.7.4 (Darwin 24.6.0)
 - rustc/cargo: 1.96.1
-- clippings: 0.1.1, commit `18f9b69` (`cargo build --release`)
+- clippings: 0.1.1, built from commit `18f9b69` (`cargo build --release`); the
+  "base" rows from `b2ec420`
 - Benchmark repo: `~/tilli/tilliX` at `7cce69e53` (read-only; not modified).
   It has grown since `2026-09-core.md`, so counts and times differ from there.
 
@@ -138,8 +148,8 @@ The check at a match stays on its line, as the search does. In the binary
 timed above it did not: with a custom regex whose tail could cross a line
 break, such as `//\s*($TAGS)[^x]*`, going to the next todo read the rest of the
 file for every match. On 4,000 todo lines that took 561 ms, and takes 0.9 ms
-since the fix, against 0.5 ms without whole-word. The scans above use the
-default regex, which has no such tail, and were not timed again.
+since the fix (`227dd8f`), against 0.5 ms without whole-word. The scans above
+use the default regex, which has no such tail, and were not timed again.
 
 A long line with more than 16 rejected candidates in a row (`// TODOS`,
 `#BUGGY`) still falls back to the regex with `\b`. A custom regex that needs
@@ -156,6 +166,8 @@ all of it. The files are scanned on different threads, so little of this shows
 in wall time.
 
 ### What the comment-aware count drops and adds
+
+Counts of the timed commit, `18f9b69`.
 
 | Set                    | Regex  | Dropped | Added | Comment-aware |
 | ---------------------- | -----: | ------: | ----: | ------------: |
