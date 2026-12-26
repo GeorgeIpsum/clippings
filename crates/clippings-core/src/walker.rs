@@ -254,6 +254,28 @@ mod tests {
         assert!(progress.take_current().is_some());
     }
 
+    /// The counters see what the scanner kept, so a tag outside a comment is
+    /// not in the live count either.
+    #[test]
+    fn observed_counts_follow_comment_aware_detection() {
+        let t = tempfile::tempdir().unwrap();
+        let root = dunce::canonicalize(t.path()).unwrap();
+        std::fs::write(root.join("a.ts"), "// TODO a\nTODO = 1\n").unwrap();
+        std::fs::write(root.join("b.ts"), "TODO = 1\n").unwrap();
+        let cfg = CoreConfig {
+            comment_aware: true,
+            ..CoreConfig::default()
+        };
+        let p = pattern::build(&cfg).unwrap();
+        let progress = ScanProgress::new();
+        let cancel = AtomicBool::new(false);
+        let out = walk_and_scan_observed(&cfg, &[root], &p, Arc::new(NativeFs), &cancel, &progress)
+            .unwrap();
+        let c = progress.counts();
+        assert_eq!((c.scanned, c.with_todos, c.todos), (2, 1, 1));
+        assert_eq!((out.seen.len(), out.files.len()), (2, 1));
+    }
+
     /// The native file system, except that `locked.ts` cannot be read.
     struct DeniedFs;
 

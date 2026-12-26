@@ -898,8 +898,15 @@ impl Server {
         let active_path = self.active_uri.as_deref().and_then(uri_to_path);
         let summary = summarize(&self.view, &self.settings, active_path.as_deref());
         let warnings = self.warnings();
-        // The walk's error is recorded when the walk ends, not here.
-        let current: Vec<String> = self.error.iter().chain(&warnings).cloned().collect();
+        // The walk's error is recorded when the walk ends, not here. The cap
+        // of the problems panel is a limit, not a configuration error.
+        let cap = self.problems_capped.then(cap_warning);
+        let current: Vec<String> = self
+            .error
+            .iter()
+            .chain(warnings.iter().filter(|w| Some(*w) != cap.as_ref()))
+            .cloned()
+            .collect();
         let noted = std::mem::replace(&mut self.noted, current.clone());
         for message in current.into_iter().filter(|m| !noted.contains(m)) {
             self.log_error(ErrorSource::Configuration, None, message);

@@ -2872,3 +2872,147 @@ fn scan_diagnostics_show_the_home_directory_as_a_tilde() {
     );
     assert_eq!(d["settings"]["general"]["exportPath"], "~/out.txt");
 }
+
+// ---- Scan progress with the problems panel and detection ----
+
+/// Notifications sent so far, oldest first. Drains the channel.
+fn notifications(rx: &Receiver<Message>) -> Vec<Notification> {
+    rx.try_iter()
+        .filter_map(|m| match m {
+            Message::Notification(n) => Some(n),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The problems pass and the progress sample are separate timers: a running
+/// scan reports while an edited document publishes, and the pass that follows
+/// the walk brings no late progress.
+#[test]
+fn progress_and_problems_share_a_scan() {
+    let (_t, root) = workspace();
+    let (mut s, rx, now, w) = scanning(&root, problems_workspace());
+    let uri = file_uri(&root.join("open.ts"));
+    open(&mut s, &uri, "// TODO open\n", now + ms(60));
+    assert_eq!(s.next_deadline(), Some(now + ms(60)), "the decorations");
+    s.tick(now + ms(60));
+    assert_eq!(s.next_deadline(), Some(now + ms(100)), "then the sample");
+    s.tick(now + ms(100));
+    assert_eq!(
+        s.next_deadline(),
+        Some(now + ms(60) + VIEW_DELAY),
+        "then the view and the problems pass"
+    );
+    s.tick(now + ms(110));
+    assert!(s.problems_due.is_none(), "the pass ran during the scan");
+    let sent = notifications(&rx);
+    let count = |sent: &[Notification], m: &str| sent.iter().filter(|n| n.method == m).count();
+    assert_eq!(count(&sent, method::PUBLISH_DIAGNOSTICS), 1);
+    assert_eq!(count(&sent, method::SCAN_PROGRESS), 1);
+
+    s.handle_work(w, now + ms(150));
+    s.tick(now + ms(1000));
+    let sent = notifications(&rx);
+    assert_eq!(
+        count(&sent, method::PUBLISH_DIAGNOSTICS),
+        2,
+        "b.ts and a.ts"
+    );
+    assert_eq!(count(&sent, method::SCAN_PROGRESS), 0);
+    assert_eq!(s.next_deadline(), None);
+}
+
+#[test]
+fn one_configuration_can_turn_on_problems_and_progress_during_a_scan() {
+    let (_t, root) = workspace();
+    let general = |problems: &str, progress: &str| json!({ "general": { "problems": problems, "showScanningProgress": progress } });
+    let (mut s, rx, now, w) = scanning(&root, general("none", "none"));
+    assert_eq!(s.next_deadline(), None);
+    let generation = s.scan_generation;
+    s.handle_notification(
+        notification(method::CONFIGURE, general("workspace", "all")),
+        now,
+    );
+    assert_eq!(s.scan_generation, generation, "neither starts a rescan");
+    assert_eq!(s.problems_due, Some(now + VIEW_DELAY));
+    assert_eq!(s.progress_due, Some(now + PROGRESS_INTERVAL));
+    s.tick(now + ms(100));
+    assert_eq!(progress_messages(&rx).len(), 1);
+    s.handle_work(w, now + ms(150));
+    s.tick(now + ms(150) + VIEW_DELAY);
+    assert_eq!(published(&rx).len(), 2);
+}
+
+/// The hold on unopened files while the index refills does not silence the
+/// progress of the walk that refills it.
+#[test]
+fn a_recovery_scan_reports_progress_and_clears_no_problems() {
+    let (_t, root) = workspace();
+    let (mut s, rx, _b, _a) = walked_workspace(&root, problems_workspace());
+    let now = Instant::now();
+    s.recover(now);
+    let w = next_walk(&s);
+    s.tick(now + ms(100));
+    let sent = notifications(&rx);
+    assert!(sent.iter().any(|n| n.method == method::SCAN_PROGRESS));
+    assert!(!sent.iter().any(|n| n.method == method::PUBLISH_DIAGNOSTICS));
+    s.handle_work(w, now + ms(150));
+    s.tick(now + ms(1000));
+    assert_eq!(published(&rx), vec![], "the same todos as before");
+    let last = s.last_scan.as_ref().unwrap();
+    assert_eq!(
+        (last.trigger, last.outcome),
+        (ScanTrigger::Recovery, Some(ScanOutcome::Completed))
+    );
+}
+
+/// The snapshot shows the settings of the other features and every status
+/// warning. Its error log has the configuration warnings only: the cap of the
+/// problems panel is a limit, not something wrong with the configuration.
+#[test]
+fn scan_diagnostics_with_detection_and_problems_settings() {
+    let (_t, root) = workspace();
+    let mut settings = problems_workspace();
+    settings["highlights"]["customHighlight"] = json!({ "TODO": { "problemSeverity": "fatal" } });
+    settings["regex"] = json!({ "commentAware": true, "wholeWord": true });
+    settings["languages"] = json!({ "customPatterns": [{ "extensions": ["zz"] }, { "extensions": ["yy"], "lineComments": ["%%"] }] });
+    let (mut s, _rx) = server(&root, settings, Arc::new(NativeFs));
+    write(&root.join("a.yy"), "%% TODO custom\nTODO = 1\n");
+    let now = Instant::now();
+    s.start(now);
+    let w = next_walk(&s);
+    s.handle_work(w, now + ms(40));
+    let big = root.join("big.ts");
+    s.index.set_disk(big.clone(), many(big, 5001, 0).todos);
+    s.tick(now + ms(40) + VIEW_DELAY);
+
+    let d = scan_diagnostics(&mut s, now + ms(200));
+    let in_effect = &d["settings"];
+    assert_eq!(in_effect["general"]["problems"], "workspace");
+    assert_eq!(
+        in_effect["highlights"]["customHighlight"]["TODO"]["problemSeverity"],
+        "fatal"
+    );
+    assert_eq!(in_effect["regex"]["commentAware"], true);
+    assert_eq!(in_effect["regex"]["wholeWord"], true);
+    assert_eq!(
+        in_effect["languages"]["customPatterns"][1]["lineComments"],
+        json!(["%%"])
+    );
+    assert_eq!(
+        d["scan"]["last"]["todos"], 3,
+        "the custom syntax found one and left the assignment out"
+    );
+
+    let mut expected = warnings(&s);
+    assert_eq!(d["state"]["warnings"], json!(expected));
+    assert_eq!(expected.len(), 3, "{expected:?}");
+    expected.retain(|w| w != CAP_WARNING);
+    assert_eq!(expected.len(), 2);
+    let logged: Vec<_> = s.errors.entries();
+    assert!(logged
+        .iter()
+        .all(|e| e.source == ErrorSource::Configuration));
+    let logged: Vec<_> = logged.into_iter().map(|e| e.message).collect();
+    assert_eq!(logged, expected);
+}
