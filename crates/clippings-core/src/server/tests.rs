@@ -2471,7 +2471,7 @@ fn configuration_and_watcher_errors_are_logged_once() {
 fn without_walked_roots_no_scan_record_is_kept() {
     let params: InitializeParams = serde_json::from_value(json!({
         "workspaceFolders": [],
-        "initializationOptions": { "protocolVersion": 1, "settings": {} },
+        "initializationOptions": { "protocolVersion": crate::PROTOCOL_VERSION, "settings": {} },
     }))
     .unwrap();
     let (tx, _rx) = unbounded();
@@ -2766,7 +2766,7 @@ fn scan_diagnostics_with_client_watchers() {
     let params: InitializeParams = serde_json::from_value(json!({
         "workspaceFolders": [{ "uri": file_uri(&root), "name": "w" }],
         "capabilities": { "workspace": { "didChangeWatchedFiles": { "dynamicRegistration": true } } },
-        "initializationOptions": { "protocolVersion": 1, "settings": { "tree": { "scanAtStartup": false } } },
+        "initializationOptions": { "protocolVersion": crate::PROTOCOL_VERSION, "settings": { "tree": { "scanAtStartup": false } } },
     }))
     .unwrap();
     let (tx, _rx) = unbounded();
