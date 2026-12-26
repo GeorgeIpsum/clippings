@@ -328,6 +328,34 @@ mod tests {
         assert_eq!(d[0].message, "NOTE check this");
     }
 
+    /// Comment-aware detection builds todos without the regex match, so the
+    /// range, the code and the message need their own check.
+    #[test]
+    fn comment_aware_todos_have_the_same_shape() {
+        let mut s = settings(|s| {
+            s.regex.comment_aware = true;
+            s.regex.regex_case_sensitive = false;
+            sev(s, "FIXME", "error");
+        });
+        let text = "let TODO = 1; /* todo one */\n/*\n * fixme two */\n// TODO\n// TODOS\n";
+        let d = diagnostics(&scan(&s, text), &s);
+        let shape: Vec<_> = d
+            .iter()
+            .map(|d| (d.range, d.code.as_deref(), d.severity, d.message.as_str()))
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                (r(at(0, 17), at(0, 21)), Some("TODO"), 3, "one"),
+                (r(at(2, 3), at(2, 8)), Some("FIXME"), 1, "two"),
+                (r(at(3, 3), at(3, 7)), Some("TODO"), 3, "TODO"),
+            ]
+        );
+
+        s.regex.whole_word_by_tag.insert("TODO".into(), false);
+        assert_eq!(diagnostics(&scan(&s, text), &s).len(), 4);
+    }
+
     #[test]
     fn fingerprints_are_equal_for_equal_lists_only() {
         let s = Settings::default();

@@ -2025,3 +2025,111 @@ fn leaving_the_workspace_scope_during_a_recovery_clears_unopened_files() {
     );
     assert!(s.problems.is_empty());
 }
+
+// ---- Problems panel with comment-aware detection ----
+
+/// `settings` with `regex.commentAware` on.
+fn comment_aware(mut settings: Value) -> Value {
+    settings["regex"] = json!({ "commentAware": true });
+    settings
+}
+
+#[test]
+fn toggling_comment_aware_republishes_open_and_unopened_files() {
+    let (_t, root) = workspace();
+    let text = "TODO = 1\n// FIXME real\n";
+    write(&root.join("c.ts"), text);
+    let (mut s, rx, _, _) = walked_workspace(&root, problems_workspace());
+    let c = file_uri(&root.join("c.ts"));
+    let d = file_uri(&root.join("d.ts"));
+    let now = Instant::now();
+    open(&mut s, &d, text, now);
+    s.tick(now);
+    assert_eq!(
+        published(&rx),
+        vec![publish_of(&d, Some(1), &["= 1", "real"])]
+    );
+
+    for (settings, messages) in [
+        (comment_aware(problems_workspace()), &["real"][..]),
+        (problems_workspace(), &["= 1", "real"][..]),
+    ] {
+        configure(&mut s, settings);
+        let w = next_walk(&s);
+        s.handle_work(w, Instant::now());
+        settle(&mut s);
+        let mut sent = published(&rx);
+        sent.sort();
+        assert_eq!(
+            sent,
+            vec![
+                publish_of(&c, None, messages),
+                publish_of(&d, Some(1), messages),
+            ],
+            "one message for each file whose todos changed"
+        );
+    }
+}
+
+#[test]
+fn an_untitled_document_is_listed_by_its_language() {
+    let (_t, root) = workspace();
+    let (mut s, rx) = server(
+        &root,
+        comment_aware(problems_open_files()),
+        Arc::new(NativeFs),
+    );
+    let uri = "untitled:Untitled-1";
+    let text = "# TODO py\n// TODO ts\n";
+    let now = Instant::now();
+    open_as(&mut s, uri, "python", text, now);
+    s.tick(now);
+    assert_eq!(published(&rx), vec![publish_of(uri, Some(1), &["py"])]);
+
+    // The editor changes a document's language by closing and reopening it.
+    close(&mut s, uri);
+    open_as(&mut s, uri, "typescript", text, Instant::now());
+    settle(&mut s);
+    assert_eq!(published(&rx), vec![publish_of(uri, Some(1), &["ts"])]);
+    assert!(s.problems[uri].from_document);
+}
+
+/// The buffer of a file is scanned by its path, as the walk scans the file, so
+/// opening it sends nothing even when the editor reports another language.
+#[test]
+fn opening_a_listed_file_under_another_language_publishes_nothing() {
+    let (_t, root) = workspace();
+    let text = "// TODO infra\nTODO = 1\n# TODO hash\n";
+    write(&root.join("main.bicep"), text);
+    let mut settings = comment_aware(problems_workspace());
+    settings["languages"] =
+        json!({ "customPatterns": [{ "extensions": ["bicep"], "lineComments": ["//"] }] });
+    let (mut s, rx) = server(&root, settings, Arc::new(NativeFs));
+    walked(&mut s);
+    let uri = file_uri(&root.join("main.bicep"));
+    assert!(published(&rx).contains(&publish_of(&uri, None, &["infra"])));
+
+    let now = Instant::now();
+    open_as(&mut s, &uri, "python", text, now);
+    s.tick(now);
+    settle(&mut s);
+    assert_eq!(published(&rx), vec![]);
+    assert!(s.problems[&uri].from_document);
+}
+
+#[test]
+fn severity_and_syntax_warnings_are_both_reported() {
+    let (_t, root) = workspace();
+    let mut settings = problems_open_files();
+    settings["highlights"]["defaultHighlight"] = json!({ "problemSeverity": "fatal" });
+    settings["languages"] = json!({ "customPatterns": [{ "extensions": ["a"] }] });
+    let (mut s, _rx) = server(&root, settings, Arc::new(NativeFs));
+    s.send_status();
+    let warnings = warnings(&s);
+    for expected in [
+        "Invalid problem severity: defaultHighlight.problemSeverity (fatal)",
+        "languages.customPatterns[0]: no lineComments or blockComments",
+    ] {
+        assert!(warnings.iter().any(|w| w == expected), "{warnings:?}");
+    }
+}
