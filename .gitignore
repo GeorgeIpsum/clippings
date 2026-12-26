@@ -8,3 +8,4 @@ node_modules/
 !/tests/fixtures/workspace/node_modules/
 /dist/
 .tok
+.DS_Store
