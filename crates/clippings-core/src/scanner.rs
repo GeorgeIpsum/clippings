@@ -1,7 +1,7 @@
 //! Scanning one file's contents into todos (spec section 5.5).
 
-use crate::comments::{is_markdown, strip_line_comment, CommentSyntax};
-use crate::detect::{accept_line, open_blocks, Hit};
+use crate::comments::{strip_line_comment, CommentSyntax};
+use crate::detect::{accept_line, block_starts, Hit};
 use crate::extract::{extract, extract_at};
 use crate::fs::Fs;
 use crate::model::{ExtraLine, Todo};
@@ -333,7 +333,7 @@ fn comment_scan_text(s: &mut Searcher, mut judge: CommentJudge<'_>, text: &[u8])
         return Vec::new();
     }
     let starts: Vec<usize> = sink.lines.iter().map(|(range, _)| range.start).collect();
-    let open = open_blocks(text, judge.syntax, &starts);
+    let open = block_starts(text, judge.syntax, &starts);
     for ((range, number), open_block) in sink.lines.into_iter().zip(open) {
         judge.line(&text[range], number, open_block);
     }
@@ -399,7 +399,7 @@ fn scan_text_with(
     let syntax = match &p.comments {
         Some(detector) => match p.syntax.resolve(path, language_id) {
             Some(syntax) => {
-                let markdown = is_markdown(path, language_id);
+                let markdown = p.syntax.is_markdown(path, language_id);
                 let judge = CommentJudge::new(p, detector, syntax, markdown);
                 return comment_scan_text(s, judge, text);
             }
@@ -452,7 +452,7 @@ pub fn scan_file_with(
     let syntax = match &p.comments {
         Some(detector) => match p.syntax.resolve(&path_str, None) {
             Some(syntax) => {
-                let markdown = is_markdown(&path_str, None);
+                let markdown = p.syntax.is_markdown(&path_str, None);
                 let mut sink = StreamSink {
                     judge: CommentJudge::new(p, detector, syntax, markdown),
                     binary: false,
@@ -839,6 +839,19 @@ mod tests {
             // Two comments on one line give two todos in both modes (Decision 8).
             ("a.c", "/* TODO a */ x /* FIXME b */\n"),
             ("a.c", "/* TODO a */ foo(); // FIXME b\n"),
+            // A list item with a comment behind it is two todos in both modes.
+            ("a.md", "- [ ] Write docs <!-- TODO: ask Bob -->\n"),
+            // An earlier marker that is not a comment does not hide the comment.
+            ("a.ts", "const u = 'https://api.example.com'; // TODO t1\n"),
+            ("a.ts", "const u = `https://${host}/x`; // TODO t1\n"),
+            ("a.ts", "const g = glob('src/*'); // TODO t2\n"),
+            ("a.ts", "app.get('/*', h); // TODO t3\n"),
+            ("a.php", "$c = '#fff'; // TODO p1\n"),
+            ("a.py", "s = '#fff' # TODO py1\n"),
+            ("a.sh", "n=${#arr[@]} # TODO s1\n"),
+            ("a.sh", "[ $# -lt 2 ] # TODO s3\n"),
+            ("a.html", "<p>See https://a.com</p> <!-- TODO h1 -->\n"),
+            ("a.vue", "<p>See https://a.com</p> <!-- TODO h1 -->\n"),
         ] {
             assert_eq!(
                 scan(sub(aware()), text, path),
@@ -986,6 +999,25 @@ mod tests {
             afters(&scan(aware(), text, "App.vue")),
             ["markup", "script", "block"]
         );
+    }
+
+    #[test]
+    fn every_comment_kind_of_sql_terraform_and_dot_m_counts() {
+        for (path, text, want) in [
+            ("a.sql", "/* TODO a */\n-- TODO b\n", &["a", "b"][..]),
+            (
+                "a.tf",
+                "// TODO a\n/* TODO b */\n# TODO c\n",
+                &["a", "b", "c"],
+            ),
+            (
+                "a.m",
+                "// TODO a\n/* TODO b */\n% TODO c\n",
+                &["a", "b", "c"],
+            ),
+        ] {
+            assert_eq!(afters(&scan(aware(), text, path)), want, "{path}");
+        }
     }
 
     #[test]

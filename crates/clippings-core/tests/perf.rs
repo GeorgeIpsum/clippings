@@ -127,6 +127,36 @@ fn whole_word_on_a_long_non_ascii_line_within_twice_the_regex_time() {
     assert!(whole < regex * 2.0, "{whole:.2} ms against {regex:.2} ms");
 }
 
+/// The comment lexer reads a line once, also when it is full of escaped quotes
+/// that no quote closes, as JSON in a single-quoted string is, or of markers
+/// that turn out not to be comments. Quadratic lexing takes minutes here.
+#[test]
+#[ignore]
+fn comment_aware_on_a_long_line_of_quotes_or_markers_is_linear() {
+    use clippings_core::config::CoreConfig;
+    let p = pattern::build(&CoreConfig {
+        comment_aware: true,
+        ..Default::default()
+    })
+    .unwrap();
+    for unit in [
+        r#"\"a"#, r"\'a", r"\`a", "/*a", "/* ", "<!--a/*a", "x//", "/", "*", "#", " # a", "'",
+    ] {
+        for (before, after) in [("x=", ""), ("x='", "' */ -->"), ("x=\"", "")] {
+            let line = format!("{before}{}{after} // TODO", unit.repeat(300_000));
+            // The second line starts inside a block when the first has an opener.
+            let text = format!("{line} one\n{line} two\n*/ -->\n");
+            let start = Instant::now();
+            scan_text(&p, text.as_bytes(), "a.php", None);
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            println!("{} KB of {before}{unit}: {ms:.2} ms", text.len() / 1024);
+            assert!(ms < 1000.0, "{before}{unit}: {ms:.2} ms");
+        }
+    }
+    let line = format!("x='{}' // TODO end\n", r#"\"a"#.repeat(300_000));
+    assert_eq!(scan_text(&p, line.as_bytes(), "a.js", None).len(), 1);
+}
+
 /// Going to the next todo searches the whole text at once. A regex whose tail
 /// could cross a line break must not make each whole-word check read on to
 /// the end of the text.

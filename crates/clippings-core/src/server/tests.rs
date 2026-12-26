@@ -925,6 +925,24 @@ fn an_untitled_document_with_a_path_keeps_its_path_syntax() {
 }
 
 #[test]
+fn an_untitled_markdown_document_keeps_its_list_items() {
+    let (_t, root) = workspace();
+    let (mut s, _rx) = server(
+        &root,
+        json!({ "regex": { "commentAware": true } }),
+        Arc::new(NativeFs),
+    );
+    for (uri, language_id) in [
+        ("untitled:/w/new.mdx", "mdx"),
+        ("untitled:/w/new.md", "plaintext"),
+        ("untitled:Untitled-1", "markdown"),
+    ] {
+        open_as(&mut s, uri, language_id, "- [ ] task\n", Instant::now());
+        assert_eq!(doc_afters(&s, uri), vec!["task"], "{uri} {language_id}");
+    }
+}
+
+#[test]
 fn navigation_resolves_an_untitled_document_as_its_scan_does() {
     let (_t, root) = workspace();
     let (mut s, _rx) = server(

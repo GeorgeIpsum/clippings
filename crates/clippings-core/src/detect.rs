@@ -21,23 +21,16 @@ pub struct Hit {
 /// Given a line and an offset in it, the end of the tag that starts exactly there.
 pub type TagAt<'a> = &'a dyn Fn(&[u8], usize) -> Option<usize>;
 
-/// Whether each line starts inside a block comment. `line_starts` are ascending
-/// byte offsets of line starts in `text`.
+/// For each line, the block comment it starts inside: the index in
+/// `syntax.block` of the open pair, or `None`. `line_starts` are ascending byte
+/// offsets of line starts in `text`.
 ///
 /// The text is lexed once, from its start to the last requested line, as code,
 /// block comments, line comments and double-quoted strings. An opener with no
 /// closer after it does not open a block, and the first closer ends a block:
-/// nesting is not tracked.
-pub fn block_starts(text: &[u8], syntax: &CommentSyntax, line_starts: &[usize]) -> Vec<bool> {
-    open_blocks(text, syntax, line_starts)
-        .into_iter()
-        .map(|open| open.is_some())
-        .collect()
-}
-
-/// [`block_starts`] that also names the block: for each line, the index in
-/// `syntax.block` of the pair that is open at the line start.
-pub fn open_blocks(
+/// nesting is not tracked. A line leader that is [`doubtful`] does not hide an
+/// opener behind it.
+pub fn block_starts(
     text: &[u8],
     syntax: &CommentSyntax,
     line_starts: &[usize],
@@ -68,6 +61,8 @@ pub fn open_blocks(
 
     // A pair whose closer was once not found has no closer further on either.
     let mut dead = vec![false; syntax.block.len()];
+    let mut string_ends = StringEnds::default();
+    let mut quotes = Quotes::new(strings);
     let mut next = 0;
     let mut i = 0;
     while i < text.len() {
@@ -94,13 +89,21 @@ pub fn open_blocks(
                         out[next] = Some(n);
                         next += 1;
                     }
-                    i = close_at + close.len();
+                    let end = close_at + close.len();
+                    if quotes.around(text, i).is_none() {
+                        quotes.restart(end);
+                    }
+                    i = end;
                     continue;
                 }
                 None => dead[n] = true,
             }
         }
-        if leader_at(syntax, text, i).is_some() {
+        if let Some(leader) = leader_at(syntax, text, i) {
+            if doubtful(text, i, &mut quotes) {
+                i += leader.len();
+                continue;
+            }
             match memchr::memchr(b'\n', &text[i..]) {
                 Some(newline) => i += newline + 1,
                 None => break,
@@ -108,7 +111,7 @@ pub fn open_blocks(
             continue;
         }
         if strings && text[i] == b'"' {
-            if let Some(end) = string_end(text, i, text.len()) {
+            if let Some(end) = string_ends.find(text, i, text.len()) {
                 i = end;
                 continue;
             }
@@ -120,7 +123,7 @@ pub fn open_blocks(
 
 /// Appends to `out` one hit for every comment on `line` whose first token is a
 /// tag, in line order. `line` has no terminator. `out` is not cleared: the caller
-/// clears and reuses one buffer, so a line with no hit allocates nothing.
+/// clears and reuses one buffer.
 pub fn accept_line(
     line: &[u8],
     in_block: bool,
@@ -131,13 +134,21 @@ pub fn accept_line(
 ) {
     let before = out.len();
     lex_line(line, in_block, syntax, tag_at, out);
-    if markdown && out.len() == before {
-        if let Some(tag) = list_item_tag(line, tag_at) {
-            out.push(Hit {
-                start: 0,
-                tag,
-                in_block: false,
-            });
+    if !markdown {
+        return;
+    }
+    if let Some(tag) = list_item_tag(line, tag_at) {
+        // The item's tag comes before any comment behind it. When the lexer has
+        // it already, as in a block comment, the lexer's hit stands.
+        if out.get(before).is_none_or(|first| first.tag.0 >= tag.1) {
+            out.insert(
+                before,
+                Hit {
+                    start: 0,
+                    tag,
+                    in_block: false,
+                },
+            );
         }
     }
 }
@@ -150,6 +161,9 @@ fn lex_line(
     out: &mut Vec<Hit>,
 ) {
     let strings = tracks_strings(syntax);
+    let mut string_ends = StringEnds::default();
+    let mut quotes = Quotes::new(strings);
+    let mut closers = Closers::default();
     let mut i = 0;
     // Code is lexed up to `bound`. While `resume` is set, the line began inside a
     // block whose closer starts at `bound` and ends at `resume`: the block state
@@ -177,7 +191,10 @@ fn lex_line(
                     in_block: true,
                 });
                 match closer {
-                    Some((_, close_end)) => i = close_end,
+                    Some((_, close_end)) => {
+                        i = close_end;
+                        quotes.restart(i);
+                    }
                     None => return,
                 }
             }
@@ -202,31 +219,36 @@ fn lex_line(
             if let Some(close) = symmetric_closer(syntax, line, bound, after_closer) {
                 let own_close =
                     memmem::find(&line[after_closer..], close).map(|at| after_closer + at);
-                if judge(
-                    line,
-                    bound,
-                    close,
-                    own_close.unwrap_or(line.len()),
-                    tag_at,
-                    out,
-                ) {
+                let limit = own_close.unwrap_or(line.len());
+                if judge(line, bound, close, limit, tag_at, out).is_ok() {
                     match own_close {
                         Some(at) => i = at + close.len(),
                         None => return,
                     }
                     bound = line.len();
+                    quotes.restart(i);
                     continue;
                 }
             }
             i = after_closer;
             bound = line.len();
+            quotes.restart(i);
             continue;
         }
         // Block openers are tested before the quote, so Python's `"""` opens a block.
-        if let Some((open, close)) = opener_at(syntax, line, i) {
-            let body = i + open.len();
-            let close_at = memmem::find(&line[body..], close).map(|at| body + at);
-            judge(line, i, open, close_at.unwrap_or(line.len()), tag_at, out);
+        if let Some((n, open, close)) = opener_at(syntax, line, i) {
+            let close_at = closers.find(line, n, close, i + open.len());
+            let judged = judge(line, i, open, close_at.unwrap_or(line.len()), tag_at, out);
+            let quoted = quotes.around(line, i);
+            if let Err(token) = judged {
+                // With no tag, an opener that nothing closes on this line, or
+                // only something behind the quotes it stands in, may be text
+                // such as the glob `'src/*'`: a comment behind it still counts.
+                if close_at.is_none_or(|at| quoted.is_some_and(|end| end <= at)) {
+                    i = token;
+                    continue;
+                }
+            }
             let own_end = close_at.map(|at| at + close.len());
             match (own_end, resume.take()) {
                 (Some(end), after_closer) => i = end.max(after_closer.unwrap_or(0)),
@@ -235,16 +257,25 @@ fn lex_line(
                 (None, None) => return,
             }
             bound = line.len();
+            if quoted.is_none() {
+                quotes.restart(i);
+            }
             continue;
         }
         if let Some(leader) = leader_at(syntax, line, i) {
+            if let Err(token) = judge(line, i, leader, bound, tag_at, out) {
+                if doubtful(line, i, &mut quotes) {
+                    i = token;
+                    continue;
+                }
+            }
             // A line comment runs to the line end, tag or no tag. Only on a line
             // that began inside a block does lexing go on, behind the closer.
-            judge(line, i, leader, bound, tag_at, out);
             match resume.take() {
                 Some(after_closer) => {
                     i = after_closer;
                     bound = line.len();
+                    quotes.restart(i);
                     continue;
                 }
                 None => return,
@@ -252,7 +283,7 @@ fn lex_line(
         }
         if strings && line[i] == b'"' {
             // A quote with no closing quote is ordinary text.
-            if let Some(end) = string_end(line, i, bound) {
+            if let Some(end) = string_ends.find(line, i, bound) {
                 i = end;
                 continue;
             }
@@ -265,9 +296,10 @@ fn lex_line(
 const REGEX_LEADERS: [&[u8]; 5] = [b"//", b"#", b"<!--", b";", b"/*"];
 
 /// Judges the comment that `marker` (a line leader or a block opener) starts at
-/// `start`, and says whether it pushed a hit: between the marker and the tag
-/// there may be only whitespace and decoration characters, and nothing at or
-/// past `limit` (the block's closer, or the line end) is looked at.
+/// `start`, and pushes its hit: between the marker and the tag there may be only
+/// whitespace and decoration characters, and nothing at or past `limit` (the
+/// block's closer, or the line end) is looked at. Without a hit, the error is
+/// the offset behind those characters, where lexing may go on.
 fn judge(
     line: &[u8],
     start: usize,
@@ -275,15 +307,15 @@ fn judge(
     limit: usize,
     tag_at: TagAt,
     out: &mut Vec<Hit>,
-) -> bool {
+) -> Result<(), usize> {
     let text = start + marker.len();
     let repeat = marker[marker.len() - 1];
     let token = skip_blank(line, text, limit, |b| is_decoration(b) || b == repeat);
     if token >= limit {
-        return false;
+        return Err(token);
     }
     let Some(end) = tag_at(line, token) else {
-        return false;
+        return Err(token);
     };
     // The hit starts where the default regex starts when it matches here: at the
     // regex leader that has only whitespace between it and the tag, which may be
@@ -312,7 +344,15 @@ fn judge(
         tag: (token, end),
         in_block: false,
     });
-    true
+    Ok(())
+}
+
+/// Whether the line leader at `at` is probably not a comment: it is glued to
+/// the text before it (`http://`, `'#fff'`, `$#`), or it stands between two
+/// single quotes or backticks of its line. Such a leader still counts when a tag
+/// follows it, but without one it does not hide a comment behind it.
+fn doubtful(text: &[u8], at: usize, quotes: &mut Quotes) -> bool {
+    (at > 0 && blank_before(text, at, 0) == 0) || quotes.around(text, at).is_some()
 }
 
 /// The tag of a Markdown list item: `^[ \t]*(-|\*|\+|\d+[.)])[ \t]+` then a tag.
@@ -407,16 +447,18 @@ fn tracks_strings(syntax: &CommentSyntax) -> bool {
     !syntax.line.iter().any(|leader| leader == "\"")
 }
 
+/// The block opener that starts at `at`: its pair's index, opener and closer.
 fn opener_at<'s>(
     syntax: &'s CommentSyntax,
     text: &[u8],
     at: usize,
-) -> Option<(&'s [u8], &'s [u8])> {
+) -> Option<(usize, &'s [u8], &'s [u8])> {
     syntax
         .block
         .iter()
-        .find(|(open, close)| usable(open, close) && text[at..].starts_with(open.as_bytes()))
-        .map(|(open, close)| (open.as_bytes(), close.as_bytes()))
+        .enumerate()
+        .find(|(_, (open, close))| usable(open, close) && text[at..].starts_with(open.as_bytes()))
+        .map(|(n, (open, close))| (n, open.as_bytes(), close.as_bytes()))
 }
 
 /// The line leader that starts at `at`. A leader that begins with a word
@@ -461,20 +503,121 @@ fn symmetric_closer<'s>(
         .find(|close| line.get(at..end) == Some(*close))
 }
 
-/// The offset after the closing quote of the string that opens at `at`, when
-/// that quote comes before `limit` and before the line ends. Backslash escapes
-/// are honoured.
-fn string_end(text: &[u8], at: usize, limit: usize) -> Option<usize> {
-    let mut i = at + 1;
-    while i < limit {
-        match text[i] {
-            b'"' => return Some(i + 1),
-            b'\n' => return None,
-            b'\\' => i += 2,
-            _ => i += 1,
+/// Finds closing quotes, and remembers where a search for one failed, so that a
+/// line full of escaped quotes is not searched to its end from each of them.
+/// Calls come with the same text and ascending offsets.
+#[derive(Default)]
+struct StringEnds {
+    /// Per quote character, the offset up to which there is no closing quote.
+    none_before: [usize; 3],
+}
+
+impl StringEnds {
+    /// The offset after the closing quote of the string that the quote at `at`
+    /// opens, when that quote comes before `limit` and before the line ends.
+    /// Backslash escapes are honoured.
+    fn find(&mut self, text: &[u8], at: usize, limit: usize) -> Option<usize> {
+        let quote = text[at];
+        let none_before = &mut self.none_before[match quote {
+            b'"' => 0,
+            b'\'' => 1,
+            _ => 2,
+        }];
+        // A quote that the failed search passed was an escaped one to it, so a
+        // search from here would see the same escapes and fail at the same place.
+        if at < *none_before {
+            return None;
+        }
+        let mut i = at + 1;
+        while i < limit {
+            match text[i] {
+                b if b == quote => return Some(i + 1),
+                b'\n' => break,
+                b'\\' => i += 2,
+                _ => i += 1,
+            }
+        }
+        *none_before = i.min(limit);
+        None
+    }
+}
+
+/// Which offsets of a line stand between two single quotes or two backticks.
+/// Such quotes are not strings to the lexer, since an apostrophe or a Rust
+/// lifetime looks the same; they only make a marker between them [`doubtful`].
+struct Quotes {
+    /// Double-quoted strings are skipped.
+    strings: bool,
+    ends: StringEnds,
+    /// Quotes before this offset are paired.
+    at: usize,
+    /// The end of the last pair.
+    end: usize,
+}
+
+impl Quotes {
+    fn new(strings: bool) -> Self {
+        Self {
+            strings,
+            ends: StringEnds::default(),
+            at: 0,
+            end: 0,
         }
     }
-    None
+
+    /// The end of the pair of quotes around `at`. Offsets must ascend from call
+    /// to call. Reads the text from the line start, or from where it last stopped.
+    fn around(&mut self, text: &[u8], at: usize) -> Option<usize> {
+        if let Some(newline) = memchr::memrchr(b'\n', text.get(self.at..at).unwrap_or_default()) {
+            self.at += newline + 1;
+        }
+        while self.at < at {
+            let quote = text[self.at];
+            let pair = quote == b'\'' || quote == b'`';
+            if pair || (self.strings && quote == b'"') {
+                if let Some(end) = self.ends.find(text, self.at, text.len()) {
+                    if pair {
+                        self.end = end;
+                    }
+                    self.at = end;
+                    continue;
+                }
+            }
+            self.at += 1;
+        }
+        (self.end > at).then_some(self.end)
+    }
+
+    /// Pairs quotes anew from `at`, behind a comment whose quotes do not count.
+    fn restart(&mut self, at: usize) {
+        self.at = at;
+        self.end = 0;
+    }
+}
+
+/// The next closer of each block pair on one line, remembered so that a line
+/// full of openers is not searched to its end from each of them.
+#[derive(Default)]
+struct Closers(Vec<(usize, Option<usize>)>);
+
+impl Closers {
+    /// The first `close`, of pair `n`, at or after `from`, which ascends from
+    /// call to call.
+    fn find(&mut self, line: &[u8], n: usize, close: &[u8], from: usize) -> Option<usize> {
+        let known = self.0.iter().position(|(pair, _)| *pair == n);
+        if let Some(k) = known {
+            let next = self.0[k].1;
+            if next.is_none_or(|at| at >= from) {
+                return next;
+            }
+        }
+        let next = memmem::find(&line[from..], close).map(|at| from + at);
+        match known {
+            Some(k) => self.0[k].1 = next,
+            None => self.0.push((n, next)),
+        }
+        next
+    }
 }
 
 #[cfg(test)]
@@ -529,18 +672,25 @@ mod tests {
         hits(s, line, in_block).first().copied()
     }
 
-    fn md(line: &str) -> Option<(usize, usize)> {
+    fn md_all(line: &str, in_block: bool) -> Vec<Hit> {
         let mut out = Vec::new();
-        accept_line(line.as_bytes(), false, &HTML, true, &tags, &mut out);
-        out.first().map(|h| (h.start, h.tag.0))
+        accept_line(line.as_bytes(), in_block, &HTML, true, &tags, &mut out);
+        out
     }
 
-    /// `block_starts` over the starts of the given 0-based lines.
+    fn md(line: &str) -> Option<(usize, usize)> {
+        md_all(line, false).first().map(|h| (h.start, h.tag.0))
+    }
+
+    /// Whether each of the given 0-based lines starts inside a block.
     fn starts(s: &CommentSyntax, text: &str, lines: &[usize]) -> Vec<bool> {
         let mut offsets = vec![0];
         offsets.extend(text.match_indices('\n').map(|(i, _)| i + 1));
         let wanted: Vec<usize> = lines.iter().map(|&l| offsets[l]).collect();
         block_starts(text.as_bytes(), s, &wanted)
+            .iter()
+            .map(Option::is_some)
+            .collect()
     }
 
     #[test]
@@ -767,6 +917,93 @@ mod tests {
         assert_eq!(md("- see TODO"), None);
         assert_eq!(md("-TODO"), None, "a list marker needs a space");
         assert_eq!(hit(&HTML, "- [ ] not markdown", false), None);
+    }
+
+    #[test]
+    fn a_list_item_and_a_comment_on_one_line_both_count() {
+        let both = |line| -> Vec<_> {
+            let hits = md_all(line, false);
+            hits.iter().map(|h| (h.start, h.tag.0)).collect()
+        };
+        assert_eq!(both("- [ ] a <!-- TODO b -->"), [(0, 2), (8, 13)]);
+        assert_eq!(both("- TODO a <!-- FIXME b -->"), [(0, 2), (9, 14)]);
+        assert_eq!(both("- a <!-- TODO b -->"), [(4, 9)]);
+        // One tag is one hit. In a block comment it is the comment's, so that the
+        // closer is still stripped from its label.
+        let hits = md_all(" * TODO a -->", true);
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].in_block && hits[0].start == 1);
+    }
+
+    #[test]
+    fn a_marker_that_is_probably_not_a_comment_does_not_end_the_line() {
+        let mixed = syn(&["//"], &[("<!--", "-->"), ("/*", "*/")]);
+        for (s, line, tag) in [
+            // Glued to the text before it.
+            (
+                &*C,
+                "const u = 'https://api.example.com'; // TODO t1",
+                "TODO",
+            ),
+            (&*C, "const u = `https://${host}/x`; // TODO t1", "TODO"),
+            (&*PHP, "$c = '#fff'; // TODO p1", "TODO"),
+            (&*HASH, "s = '#fff' # TODO py1", "TODO"),
+            (&*HASH, "n=${#arr[@]} # TODO s1", "TODO"),
+            (&*HASH, "[ $# -lt 2 ] # TODO s3", "TODO"),
+            (
+                &mixed,
+                "<p>See https://example.com</p> <!-- TODO h1 -->",
+                "TODO",
+            ),
+            (
+                &mixed,
+                "<p>don't open https://a.b <!-- TODO it's --></p>",
+                "TODO",
+            ),
+            // Between two single quotes or backticks.
+            (&*HASH, "s = 'a # b' # TODO q1", "TODO"),
+            (&*C, r"s = 'it\'s // b' // TODO q2", "TODO"),
+            (&*C, r#"s = "it's" + ' // x'; // TODO q3"#, "TODO"),
+            (&*C, "/* don't */ f(' // x'); // TODO q4", "TODO"),
+            // A block opener with no closer on the line.
+            (&*C, "const g = glob('src/*'); // TODO t2", "TODO"),
+            (&*C, "app.get('/*', h); // TODO t3", "TODO"),
+            // A quoted opener does not take the closer of a later comment.
+            (&*C, "app.get('/*', h); /* TODO t4 */", "TODO"),
+            (&*C, "app.get('/*', h); // TODO t5 */", "TODO"),
+        ] {
+            let at = line.find(tag).unwrap();
+            for in_block in [false, true] {
+                let found = hits(s, line, in_block);
+                assert_eq!(found.len(), 1, "{line} {in_block}: {found:?}");
+                assert_eq!(found[0].1, at, "{line} {in_block}");
+            }
+        }
+        // A closed comment between two apostrophes is still a comment.
+        assert_eq!(hits(&C, "don't /* a */ x // TODO b don't", false).len(), 1);
+        // A real line comment ends the line, wherever its apostrophes are.
+        assert!(hits(&C, "x = 1; // don't // TODO b", false).is_empty());
+        assert!(hits(&C, "x = 'a'; // note // TODO b", false).is_empty());
+        assert!(hits(&C, "x = 1; /// note // TODO b", false).is_empty());
+        assert!(hits(&PHP, "// note # TODO b", false).is_empty());
+    }
+
+    #[test]
+    fn a_leader_that_is_probably_not_a_comment_does_not_hide_a_block_opener() {
+        for first in [
+            "const u = 'http://a/b'; /*",
+            "const u = `http://a/b`; /*",
+            "s = 'a // b'; /*",
+        ] {
+            let text = format!("{first}\n TODO x\n*/\nTODO = 1\n");
+            assert_eq!(starts(&C, &text, &[1, 3]), [true, false], "{first}");
+        }
+        assert_eq!(starts(&C, "x; // don't /*\n TODO\n*/\n", &[1]), [false]);
+        // The pair that is open is named.
+        assert_eq!(
+            block_starts(b"<!--\nTODO\n-->\n", &PHP, &[0, 5, 10]),
+            [None, Some(1), Some(1)]
+        );
     }
 
     #[test]

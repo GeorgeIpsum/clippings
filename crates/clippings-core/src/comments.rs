@@ -27,8 +27,9 @@ impl CommentSyntax {
     }
 }
 
-/// The built-in syntaxes. The last three exist only for comment-aware
-/// detection (mixed files).
+/// The built-in syntaxes. The label table knows those up to `Lua`; the others
+/// exist only for comment-aware detection, where a comment kind that is missing
+/// costs todos.
 #[derive(Clone, Copy, Debug)]
 enum Builtin {
     CLike,
@@ -44,6 +45,10 @@ enum Builtin {
     Mixed,
     Php,
     Mdx,
+    Sql,
+    Terraform,
+    /// `.m` is MATLAB or Objective-C.
+    DotM,
 }
 
 impl Builtin {
@@ -52,6 +57,7 @@ impl Builtin {
         use Builtin::*;
         let all = [
             CLike, Hash, Html, Dash, Semi, Percent, Quote, Haskell, Python, Lua, Mixed, Php, Mdx,
+            Sql, Terraform, DotM,
         ];
         all.iter()
             .map(|b| match b {
@@ -68,13 +74,16 @@ impl Builtin {
                 Mixed => CommentSyntax::of(&["//"], &[("<!--", "-->"), ("/*", "*/")]),
                 Php => CommentSyntax::of(&["//", "#"], &[("/*", "*/"), ("<!--", "-->")]),
                 Mdx => CommentSyntax::of(&[], &[("<!--", "-->"), ("/*", "*/")]),
+                Sql => CommentSyntax::of(&["--"], &[("/*", "*/")]),
+                Terraform => CommentSyntax::of(&["#", "//"], &[("/*", "*/")]),
+                DotM => CommentSyntax::of(&["%", "//"], &[("/*", "*/")]),
             })
             .collect()
     }
 
     /// By lowercased file name: its extension, or for a name without one a
-    /// few well-known names such as `Dockerfile`. `aware` adds the mixed-file
-    /// syntaxes.
+    /// few well-known names such as `Dockerfile`. `aware` adds the
+    /// syntaxes of comment-aware detection.
     fn for_name(name: &str, aware: bool) -> Option<Builtin> {
         use Builtin::*;
         // As `Path::extension`: a leading dot alone does not start one.
@@ -92,6 +101,9 @@ impl Builtin {
                 "html" | "htm" | "vue" | "svelte" => return Some(Mixed),
                 "php" => return Some(Php),
                 "mdx" => return Some(Mdx),
+                "sql" => return Some(Sql),
+                "tf" => return Some(Terraform),
+                "m" => return Some(DotM),
                 _ => {}
             }
         }
@@ -125,13 +137,16 @@ impl Builtin {
             | "prisma" => CLike,
             "python" => Python,
             "shellscript" | "ruby" | "perl" | "r" | "yaml" | "toml" | "ini" | "properties"
-            | "dockerfile" | "makefile" | "cmake" | "nix" | "powershell" | "terraform"
-            | "elixir" | "julia" => Hash,
+            | "dockerfile" | "makefile" | "cmake" | "nix" | "powershell" | "elixir" | "julia" => {
+                Hash
+            }
+            "terraform" => Terraform,
             "xml" | "markdown" => Html,
             "html" | "vue" | "svelte" => Mixed,
             "php" => Php,
             "mdx" => Mdx,
-            "sql" | "ada" | "elm" => Dash,
+            "sql" => Sql,
+            "ada" | "elm" => Dash,
             "lua" => Lua,
             "haskell" => Haskell,
             "lisp" | "clojure" | "scheme" => Semi,
@@ -230,7 +245,7 @@ fn lowercase<'a>(name: &'a str, buf: &'a mut [u8; NAME_BUFFER]) -> &'a str {
 #[derive(Debug)]
 pub struct SyntaxTable {
     builtin: Vec<CommentSyntax>,
-    /// Comment-aware detection is active: the mixed-file syntaxes and the
+    /// Comment-aware detection is active: its own built-in syntaxes and the
     /// built-in language ids apply.
     aware: bool,
     /// The syntaxes of the usable custom entries, in array order. The maps
@@ -386,15 +401,8 @@ impl SyntaxTable {
     /// Does not allocate, except for a name longer than 256 bytes and when a
     /// custom glob matches.
     pub fn resolve(&self, path: &str, language_id: Option<&str>) -> Option<&CommentSyntax> {
-        if let Some(id) = language_id.filter(|id| !id.is_empty()) {
-            if let Some(&entry) = self.language_ids.get(id) {
-                return Some(&self.custom[entry]);
-            }
-            if self.aware {
-                if let Some(b) = Builtin::for_language_id(id) {
-                    return Some(&self.builtin[b as usize]);
-                }
-            }
+        if let Some(syntax) = language_id.and_then(|id| self.by_language_id(id)) {
+            return Some(syntax);
         }
         let name = Path::new(path).file_name()?.to_str()?;
         let mut buf = [0u8; NAME_BUFFER];
@@ -409,6 +417,40 @@ impl SyntaxTable {
             return Some(&self.custom[entry]);
         }
         Builtin::for_name(name, self.aware).map(|b| &self.builtin[b as usize])
+    }
+
+    /// The syntax that a language id names, custom entries first.
+    fn by_language_id(&self, id: &str) -> Option<&CommentSyntax> {
+        if id.is_empty() {
+            return None;
+        }
+        if let Some(&entry) = self.language_ids.get(id) {
+            return Some(&self.custom[entry]);
+        }
+        let builtin = self.aware.then(|| Builtin::for_language_id(id))??;
+        Some(&self.builtin[builtin as usize])
+    }
+
+    /// Whether a document is Markdown, in the order of [`Self::resolve`]: by its
+    /// language id when that is `markdown` or `mdx` or names a syntax, else by
+    /// the extension `md`, `markdown` or `mdx`.
+    pub fn is_markdown(&self, path: &str, language_id: Option<&str>) -> bool {
+        if let Some(id) = language_id {
+            if matches!(id, "markdown" | "mdx") {
+                return true;
+            }
+            if self.by_language_id(id).is_some() {
+                return false;
+            }
+        }
+        Path::new(path)
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| {
+                ["md", "markdown", "mdx"]
+                    .iter()
+                    .any(|m| e.eq_ignore_ascii_case(m))
+            })
     }
 
     /// The custom entry for a path, by its lowercased file name.
@@ -441,22 +483,6 @@ impl SyntaxTable {
             self.association_extensions.find(name),
         )
     }
-}
-
-/// Whether a document is Markdown: by its language id when it has one, else
-/// by the extension `md`, `markdown` or `mdx`.
-pub fn is_markdown(path: &str, language_id: Option<&str>) -> bool {
-    if let Some(id) = language_id.filter(|id| !id.is_empty()) {
-        return id == "markdown";
-    }
-    Path::new(path)
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| {
-            ["md", "markdown", "mdx"]
-                .iter()
-                .any(|m| e.eq_ignore_ascii_case(m))
-        })
 }
 
 /// Trims `text` and strips one leading single-line comment leader.
@@ -708,8 +734,25 @@ mod tests {
         assert_eq!(php.line, ["//", "#"]);
         assert_eq!(php.block.len(), 2);
         assert!(t.resolve("a.mdx", None).is_some());
-        assert!(is_markdown("docs/A.MDX", None) && is_markdown("x", Some("markdown")));
-        assert!(!is_markdown("a.md", Some("plaintext")) && !is_markdown("a.txt", None));
+        for (names, line, blocks) in [
+            (["a.sql", "sql"], &["--"][..], 1),
+            (["a.tf", "terraform"], &["#", "//"], 1),
+            (["a.m", ""], &["%", "//"], 1),
+        ] {
+            let by_path = t.resolve(names[0], None).unwrap();
+            assert_eq!(by_path.line, line, "{names:?}");
+            assert_eq!(by_path.block.len(), blocks, "{names:?}");
+            if !names[1].is_empty() {
+                assert_eq!(t.resolve("x", Some(names[1])), Some(by_path), "{names:?}");
+            }
+        }
+        // With the defaults these files keep the label table's syntax.
+        let defaults = table(&CoreConfig::default());
+        for (path, line) in [("a.sql", "--"), ("a.tf", "#"), ("a.m", "%")] {
+            let s = defaults.resolve(path, None).unwrap();
+            assert_eq!(s.line, [line], "{path}");
+            assert!(s.block.is_empty(), "{path}");
+        }
         // The additions need comment-aware to be active, not just switched on.
         let ignored = table(&CoreConfig {
             comment_aware: true,
@@ -718,6 +761,26 @@ mod tests {
         });
         assert!(ignored.resolve("a.mdx", None).is_none());
         assert!(ignored.resolve("x", Some("python")).is_none());
+    }
+
+    #[test]
+    fn markdown_follows_the_resolution_order() {
+        let t = table(&CoreConfig {
+            comment_aware: true,
+            custom_patterns: vec![entry(
+                json!({"languageIds": ["foo"], "lineComments": ["#"]}),
+            )],
+            ..Default::default()
+        });
+        assert!(t.is_markdown("docs/A.MDX", None) && t.is_markdown("x", Some("markdown")));
+        assert!(t.is_markdown("untitled:/w/new.mdx", Some("mdx")));
+        assert!(t.is_markdown("a.md", Some("")));
+        assert!(!t.is_markdown("a.txt", None) && !t.is_markdown("a.txt", Some("plaintext")));
+        // An id that names no syntax leaves the choice to the path, as `resolve` does.
+        assert!(t.is_markdown("a.md", Some("plaintext")));
+        // An id that names one, built in or custom, wins over the path.
+        assert!(!t.is_markdown("a.md", Some("python")));
+        assert!(!t.is_markdown("a.md", Some("foo")));
     }
 
     #[test]
