@@ -25,7 +25,7 @@ fn view_rebuild_and_diff_with_10k_todos_under_15ms() {
     let text: String = (0..20)
         .map(|i| format!("code();\n// TODO item {i}\n"))
         .collect();
-    let todos = scan_text(&p, text.as_bytes(), "a.ts");
+    let todos = scan_text(&p, text.as_bytes(), "a.ts", None);
     let paths: Vec<PathBuf> = (0..500)
         .map(|i| PathBuf::from(format!("/w/d{}/f{i}.ts", i % 50)))
         .collect();
@@ -75,7 +75,7 @@ fn decorations_for_a_50k_line_buffer_under_20ms() {
     let mut times = Vec::new();
     for _ in 0..15 {
         let start = Instant::now();
-        let todos = scan_text(&p, text.as_bytes(), "a.ts");
+        let todos = scan_text(&p, text.as_bytes(), "a.ts", None);
         let d = decorate(text.as_bytes(), &todos, &s, &p);
         assert_eq!(d["TODO"].len(), 500);
         times.push(start.elapsed().as_secs_f64() * 1000.0);
@@ -83,4 +83,111 @@ fn decorations_for_a_50k_line_buffer_under_20ms() {
     let m = median(times);
     println!("scan + decorations, 50,000 lines: {m:.2} ms");
     assert!(m < 20.0, "{m:.2} ms");
+}
+
+/// Unicode `\b` is slow on non-ASCII text, so the main matcher must not
+/// carry it: one long line with a few such bytes, as in a minified bundle's
+/// source map, costs about the same with whole-word matching as without.
+#[test]
+#[ignore]
+fn whole_word_on_a_long_non_ascii_line_within_twice_the_regex_time() {
+    use clippings_core::config::CoreConfig;
+    let mut line = String::from("\"");
+    for i in 0..40_000 {
+        line.push_str("var a = b(c); // d\\n");
+        match i {
+            20_000 => line.push_str("// TODOS "),
+            _ if i % 1_000 == 0 => line.push_str("é → DEBUG"),
+            _ => {}
+        }
+    }
+    line.push_str("\" // TODO end\n");
+    let time = |whole_word: bool| {
+        let cfg = CoreConfig {
+            whole_word,
+            ..Default::default()
+        };
+        let p = pattern::build(&cfg).unwrap();
+        let mut found = 0;
+        let mut times = Vec::new();
+        for _ in 0..15 {
+            let start = Instant::now();
+            found = scan_text(&p, line.as_bytes(), "a.map", None).len();
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        (median(times), found)
+    };
+    let (regex, regex_found) = time(false);
+    let (whole, whole_found) = time(true);
+    println!(
+        "one {} KB line: {regex:.2} ms, whole-word {whole:.2} ms",
+        line.len() / 1024
+    );
+    assert_eq!((regex_found, whole_found), (2, 1));
+    assert!(whole < regex * 2.0, "{whole:.2} ms against {regex:.2} ms");
+}
+
+/// The comment lexer reads a line once, also when it is full of escaped quotes
+/// that no quote closes, as JSON in a single-quoted string is, or of markers
+/// that turn out not to be comments. Quadratic lexing takes minutes here.
+#[test]
+#[ignore]
+fn comment_aware_on_a_long_line_of_quotes_or_markers_is_linear() {
+    use clippings_core::config::CoreConfig;
+    let p = pattern::build(&CoreConfig {
+        comment_aware: true,
+        ..Default::default()
+    })
+    .unwrap();
+    for unit in [
+        r#"\"a"#, r"\'a", r"\`a", "/*a", "/* ", "<!--a/*a", "x//", "/", "*", "#", " # a", "'",
+    ] {
+        for (before, after) in [("x=", ""), ("x='", "' */ -->"), ("x=\"", "")] {
+            let line = format!("{before}{}{after} // TODO", unit.repeat(300_000));
+            // The second line starts inside a block when the first has an opener.
+            let text = format!("{line} one\n{line} two\n*/ -->\n");
+            let start = Instant::now();
+            scan_text(&p, text.as_bytes(), "a.php", None);
+            let ms = start.elapsed().as_secs_f64() * 1000.0;
+            println!("{} KB of {before}{unit}: {ms:.2} ms", text.len() / 1024);
+            assert!(ms < 1000.0, "{before}{unit}: {ms:.2} ms");
+        }
+    }
+    let line = format!("x='{}' // TODO end\n", r#"\"a"#.repeat(300_000));
+    assert_eq!(scan_text(&p, line.as_bytes(), "a.js", None).len(), 1);
+}
+
+/// Going to the next todo searches the whole text at once. A regex whose tail
+/// could cross a line break must not make each whole-word check read on to
+/// the end of the text.
+#[test]
+#[ignore]
+fn whole_word_navigation_with_an_open_ended_regex_within_ten_times_the_regex_time() {
+    use clippings_core::config::CoreConfig;
+    use clippings_core::navigate::{navigate, Direction};
+    use clippings_core::position::Position;
+    let text = "// TODO mend this thing here soon please\n".repeat(4_000);
+    let time = |whole_word: bool| {
+        let cfg = CoreConfig {
+            regex: r"//\s*($TAGS)[^x]*".into(),
+            whole_word,
+            ..Default::default()
+        };
+        let p = pattern::build(&cfg).unwrap();
+        let cursor = [Position {
+            line: 3_000,
+            character: 5,
+        }];
+        let mut times = Vec::new();
+        for _ in 0..15 {
+            let start = Instant::now();
+            let hit = navigate(text.as_bytes(), &p, None, &cursor, Direction::Next);
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+            assert_eq!(hit.unwrap()[0].start.line, 3_001);
+        }
+        median(times)
+    };
+    let (regex, whole) = (time(false), time(true));
+    println!("next todo, 4,000 todo lines: {regex:.2} ms, whole-word {whole:.2} ms");
+    assert!(whole < regex * 10.0, "{whole:.2} ms against {regex:.2} ms");
 }

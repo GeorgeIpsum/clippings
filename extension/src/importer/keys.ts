@@ -73,6 +73,10 @@ export const NEW_KEYS = [
   'trace.server',
   'tree.buttons.cycleViewStyle',
   'tree.buttons.toggleExpansion',
+  'regex.commentAware',
+  'regex.wholeWord',
+  'regex.wholeWordByTag',
+  'languages.customPatterns',
 ] as const;
 
 /** todo-tree settings with no Clippings equivalent; `general.debug` maps to a log level. */

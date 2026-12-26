@@ -1289,12 +1289,99 @@
             "markdownDescription": "Force the regex to match over multiple lines. Allows use of `[\\s\\S]` to match anything including newlines.",
             "type": "boolean",
             "scope": "window"
+          },
+          "clippings.regex.commentAware": {
+            "default": false,
+            "markdownDescription": "Count a tag only when it is the first token of a comment for the file's language, or of a Markdown list item. Applies only while `#clippings.regex.regex#` is the default; files whose language is unknown are matched by the regex as before.",
+            "type": "boolean",
+            "scope": "window"
+          },
+          "clippings.regex.wholeWord": {
+            "default": false,
+            "markdownDescription": "Match tags expanded from **($TAGS)** as whole words only, so `BUG` does not match inside `DEBUG`.",
+            "type": "boolean",
+            "scope": "window"
+          },
+          "clippings.regex.wholeWordByTag": {
+            "default": {},
+            "markdownDescription": "Per-tag override of whole-word matching, e.g. `{ \"BUG\": true, \"TODO\": false }`. Keys are tags exactly as spelled in `#clippings.general.tags#`.",
+            "type": "object",
+            "additionalProperties": {
+              "type": "boolean"
+            },
+            "scope": "window"
+          }
+        }
+      },
+      {
+        "title": "Languages",
+        "order": 7,
+        "type": "object",
+        "properties": {
+          "clippings.languages.customPatterns": {
+            "default": [],
+            "markdownDescription": "Comment syntax for languages Clippings does not know, or corrections to ones it does. An entry replaces the built-in syntax for the files it matches.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "languageIds": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "markdownDescription": "VS Code language ids, e.g. `\"bicep\"`. For files on disk a language id works only through the file associations of extensions installed where Clippings runs, and through `#files.associations#`. In a remote window (SSH, WSL, containers) use `extensions` or `filenames` if a language extension is installed only on the local side."
+                },
+                "extensions": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "markdownDescription": "File extensions, with or without the dot, case-insensitive."
+                },
+                "filenames": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "markdownDescription": "Whole file names, case-insensitive, e.g. `\"Justfile\"`."
+                },
+                "filenameGlobs": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "markdownDescription": "Globs matched against the file name only, e.g. `\"Dockerfile.*\"`."
+                },
+                "lineComments": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  },
+                  "markdownDescription": "Single-line leaders, e.g. `[\"//\", \"#\"]`."
+                },
+                "blockComments": {
+                  "type": "array",
+                  "items": {
+                    "type": "array",
+                    "items": {
+                      "type": "string"
+                    },
+                    "minItems": 2,
+                    "maxItems": 2
+                  },
+                  "markdownDescription": "Block markers as `[start, end]` pairs, e.g. `[[\"/*\", \"*/\"]]`."
+                }
+              }
+            },
+            "scope": "window"
           }
         }
       },
       {
         "title": "Server",
-        "order": 7,
+        "order": 8,
         "type": "object",
         "properties": {
           "clippings.server.path": {

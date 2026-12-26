@@ -14,7 +14,7 @@ import {
   type StylesParams,
   type ViewNode,
 } from '../../protocol';
-import { LspProcess } from './lspProcess';
+import { LspProcess, type Incoming } from './lspProcess';
 
 // Each list must name every field of its TypeScript type (the compiler checks
 // that) and exactly the fields the server sends (the tests check that).
@@ -47,7 +47,16 @@ describe('protocol mirror against the real server', function () {
     writeFileSync(join(dir, 'a.ts'), '// TODO first\n// FIXME second\n');
     server = new LspProcess();
     const settings = buildConfiguration({
-      groups: { general: {}, highlights: { customHighlight: { TODO: { gutterIcon: true } } }, filtering: {}, tree: {}, regex: {} },
+      groups: {
+        general: {},
+        highlights: { customHighlight: { TODO: { gutterIcon: true } } },
+        filtering: {},
+        tree: {},
+        regex: {},
+        languages: {},
+      },
+      contributedLanguages: () => [],
+      fileAssociations: () => ({}),
       filesExclude: {},
       searchExclude: {},
       explorerCompactFolders: false,
@@ -104,5 +113,66 @@ describe('protocol mirror against the real server', function () {
     assert.deepEqual(keys(todo), keys(styleFields));
     assert.deepEqual(todo.color, { theme: 'editor.background' });
     assert.deepEqual(todo.gutterIcon, { kind: 'check', colour: 'green' });
+  });
+
+  it('the server accepts the detection settings the client builds', async () => {
+    const other = mkdtempSync(join(tmpdir(), 'clippings-detection-'));
+    writeFileSync(join(other, 'a.ts'), 'TODO = 1\n// TODO real\n');
+    const second = new LspProcess();
+    try {
+      const settings = buildConfiguration({
+        groups: {
+          general: {},
+          highlights: {},
+          filtering: {},
+          tree: {},
+          regex: { commentAware: true, wholeWordByTag: { BUG: true } },
+          languages: { customPatterns: [{ languageIds: ['bicep'], lineComments: ['//'] }, { extensions: ['a'] }] },
+        },
+        contributedLanguages: () => [{ id: 'bicep', extensions: ['.bicep'] }],
+        fileAssociations: () => ({}),
+        filesExclude: {},
+        searchExclude: {},
+        explorerCompactFolders: false,
+        viewState: { currentFilter: '', filtered: false, includeGlobs: [], excludeGlobs: [] },
+      });
+      assert.deepEqual(settings.languageAssociations, {
+        bicep: { extensions: ['.bicep'], filenames: [], filenamePatterns: [] },
+      });
+      await second.request('initialize', {
+        processId: process.pid,
+        workspaceFolders: [{ uri: pathToFileURL(other).href, name: 'w' }],
+        capabilities: {},
+        initializationOptions: { protocolVersion: PROTOCOL_VERSION, settings },
+      });
+      second.notify('initialized', {});
+      // The scan is over at the first status that is not scanning; the tree
+      // is the scanned one from the next treeChanged on.
+      const isDone = (m: Incoming) => m.method === Method.status && (m.params as StatusParams).scanning === false;
+      const status = (await second.waitFor(isDone)).params as StatusParams;
+      assert.deepEqual(status.warnings, ['languages.customPatterns[1]: no lineComments or blockComments']);
+      assert.equal(status.error, null);
+      await second.waitFor(
+        (m) => m.method === Method.treeChanged && second.received.indexOf(m) > second.received.findIndex(isDone),
+      );
+
+      // Walk down to the file: only the comment counts, not the assignment.
+      const files: string[] = [];
+      const todos: string[] = [];
+      const walk = async (parent: ViewNode | null): Promise<void> => {
+        const { nodes } = (await second.request(Method.children, { parent: parent?.id ?? null })) as ChildrenResult;
+        for (const node of nodes) {
+          if (node.contextValue === 'file') files.push(node.label);
+          if (parent?.contextValue === 'file') todos.push(node.label);
+          if (node.hasChildren) await walk(node);
+        }
+      };
+      await walk(null);
+      assert.deepEqual(files, ['a.ts']);
+      assert.deepEqual(todos, ['TODO real']);
+    } finally {
+      await second.close();
+      rmSync(other, { recursive: true, force: true });
+    }
   });
 });

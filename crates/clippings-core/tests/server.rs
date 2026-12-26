@@ -28,7 +28,7 @@ impl Client {
     fn start(root: &Path, settings: Value, dynamic: bool) -> Client {
         Self::start_with(
             root,
-            json!({ "protocolVersion": 1, "settings": settings }),
+            json!({ "protocolVersion": 2, "settings": settings }),
             dynamic,
         )
     }
@@ -542,4 +542,66 @@ fn notify_reports_changes_under_a_symlinked_root() {
         std::thread::sleep(Duration::from_millis(100));
     }
     c.shutdown();
+}
+
+#[test]
+fn turning_comment_aware_on_rescans_and_changes_the_tree() {
+    let (_t, root) = workspace();
+    std::fs::write(root.join("c.ts"), "TODO = 1\n").unwrap();
+    let mut c = Client::start(&root, settings(), true);
+    c.settled_top();
+    let root_id = c.children(None)["nodes"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        labels(&c.children(Some(&root_id))),
+        vec!["src", "b.ts", "c.ts"]
+    );
+
+    let mut on = settings();
+    on["regex"] = json!({ "commentAware": true });
+    c.notify("clippings/configure", on);
+    c.expect("clippings/status", |s| s["scanning"] == true);
+    c.expect("clippings/status", |s| s["scanning"] == false);
+    c.expect("clippings/treeChanged", |_| true);
+    let root_id = c.children(None)["nodes"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(labels(&c.children(Some(&root_id))), vec!["src", "b.ts"]);
+    c.shutdown();
+}
+
+#[test]
+fn a_wrongly_typed_custom_pattern_names_its_path() {
+    let (_t, root) = workspace();
+    let mut c = Client::start(
+        &root,
+        json!({ "languages": { "customPatterns": [{}, { "lineComments": "#" }] } }),
+        true,
+    );
+    let status = c.expect("clippings/status", |s| {
+        s["warnings"].as_array().is_some_and(|w| !w.is_empty())
+    });
+    let warning = status["warnings"][0].as_str().unwrap();
+    assert!(
+        warning.starts_with(
+            "Invalid configuration, using the defaults: languages.customPatterns[1].lineComments: invalid type"
+        ),
+        "{warning}"
+    );
+    c.shutdown();
+}
+
+#[test]
+fn a_version_1_client_is_rejected() {
+    let (_t, root) = workspace();
+    let mut c = Client::start_with(&root, json!({ "protocolVersion": 1 }), true);
+    let r = c.thread.take().unwrap().join().unwrap();
+    let error = r.unwrap_err();
+    assert!(
+        error.contains("protocol version mismatch: client Some(1), server 2"),
+        "{error}"
+    );
 }

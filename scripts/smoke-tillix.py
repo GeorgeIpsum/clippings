@@ -286,7 +286,7 @@ def main() -> int:
                         }
                     },
                     "initializationOptions": {
-                        "protocolVersion": 1,
+                        "protocolVersion": 2,
                         "settings": {
                             "general": {"tags": TAGS, "statusBar": "total"}
                         },

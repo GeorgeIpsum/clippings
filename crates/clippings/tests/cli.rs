@@ -9,7 +9,7 @@ fn probe_prints_versions() {
     let out = bin().arg("probe").output().unwrap();
     assert!(out.status.success());
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["protocolVersion"], 1);
+    assert_eq!(v["protocolVersion"], 2);
     assert_eq!(v["version"], env!("CARGO_PKG_VERSION"));
 }
 
@@ -50,6 +50,79 @@ fn scan_text_output_and_flags() {
         String::from_utf8_lossy(&hidden.stdout),
         ".hidden/a.ts:1:1: FIXME hidden\n"
     );
+}
+
+#[test]
+fn scan_comment_aware_and_whole_word_flags() {
+    let t = tempfile::tempdir().unwrap();
+    std::fs::write(
+        t.path().join("a.ts"),
+        "TODO = 1\n// TODO real\n// TODOS plural\n",
+    )
+    .unwrap();
+    let run = |flags: &[&str]| {
+        let out = bin()
+            .arg("scan")
+            .args(flags)
+            .arg(t.path())
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{flags:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(
+        run(&[]),
+        "a.ts:1:1: TODO = 1\na.ts:2:1: TODO real\na.ts:3:1: TODO S plural\n"
+    );
+    assert_eq!(
+        run(&["--whole-word"]),
+        "a.ts:1:1: TODO = 1\na.ts:2:1: TODO real\n"
+    );
+    assert_eq!(run(&["--comment-aware"]), "a.ts:2:1: TODO real\n");
+    // Either flag alone is enough; together comment-aware decides.
+    assert_eq!(
+        run(&["--comment-aware", "--whole-word"]),
+        "a.ts:2:1: TODO real\n"
+    );
+
+    // `watch` shares the flags (it shares `load_config`).
+    for sub in ["scan", "watch"] {
+        let help = bin().args([sub, "--help"]).output().unwrap();
+        let help = String::from_utf8(help.stdout).unwrap();
+        for flag in ["--comment-aware", "--whole-word"] {
+            assert!(help.contains(flag), "{sub} --help lacks {flag}:\n{help}");
+        }
+    }
+}
+
+#[test]
+fn an_unusable_custom_pattern_warns_on_stderr() {
+    let t = tempfile::tempdir().unwrap();
+    std::fs::write(t.path().join("a.ts"), "// TODO a\n").unwrap();
+    let cfg = t.path().join("c.json");
+    std::fs::write(
+        &cfg,
+        r#"{"customPatterns":[{"extensions":["zz"],"lineComments":[""]}]}"#,
+    )
+    .unwrap();
+    let out = bin()
+        .args(["scan", "--json", "--config"])
+        .arg(&cfg)
+        .arg(t.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("warning: languages.customPatterns[0]"),
+        "{err}"
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["files"][0]["todos"][0]["after"], "a");
 }
 
 #[test]

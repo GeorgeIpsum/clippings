@@ -7,6 +7,7 @@ pub mod main_loop;
 pub mod watch;
 
 use crate::admission::Admission;
+use crate::comments::SyntaxTable;
 use crate::config::ScanMode;
 use crate::decorations::decorate;
 use crate::documents::{apply_changes, Document, Documents};
@@ -110,6 +111,13 @@ pub struct Server {
     last_status: Option<StatusParams>,
     /// Why the last `clippings/configure` payload could not be read.
     config_warning: Option<String>,
+    /// Problems in `languages.customPatterns`, from the current
+    /// configuration: the pattern in use may be an older one when the
+    /// current regex does not compile.
+    syntax_warnings: Vec<String>,
+    /// Whether `regex.commentAware` was on with a custom regex at the last
+    /// rebuild, so the log says so once per change and not on every rescan.
+    comment_aware_ignored: bool,
 }
 
 fn instance_id() -> String {
@@ -215,6 +223,8 @@ impl Server {
             work_rx,
             last_status: None,
             config_warning: None,
+            syntax_warnings: Vec::new(),
+            comment_aware_ignored: false,
         };
         s.rebuild_scan_state();
         s
@@ -261,11 +271,22 @@ impl Server {
         let core = self.settings.core();
         match pattern::build(&core) {
             Ok(pt) => {
+                self.syntax_warnings = pt.syntax_warnings.clone();
                 self.pattern = Arc::new(pt);
                 self.error = None;
             }
-            Err(e) => self.error = Some(e.to_string()),
+            Err(e) => {
+                // The old pattern stays, but its warnings are about an older
+                // configuration: report the current custom entries.
+                self.syntax_warnings = SyntaxTable::new(&core).1;
+                self.error = Some(e.to_string());
+            }
         }
+        let ignored = core.comment_aware_ignored();
+        if ignored && !self.comment_aware_ignored {
+            tracing::info!("regex.commentAware has no effect: regex.regex is not the default");
+        }
+        self.comment_aware_ignored = ignored;
         let env = self.env.clone();
         match resolve_roots(&self.folders, &core, &|n| env(n)) {
             Ok(r) => self.roots = r,
@@ -375,12 +396,35 @@ impl Server {
         if !doc.admitted {
             return Vec::new();
         }
-        let path = doc
-            .path
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| doc.uri.clone());
-        scan_text(&self.pattern, doc.text.as_bytes(), &path)
+        self.scan_buffer(doc)
+    }
+
+    /// Scans an open document, admitted or not. The one place that chooses how
+    /// a document's text is scanned: the tree, the decorations and navigation
+    /// all go through it.
+    fn scan_buffer(&self, doc: &Document) -> Vec<crate::model::Todo> {
+        let path = match &doc.path {
+            Some(path) => path.to_string_lossy(),
+            None => doc.uri.as_str().into(),
+        };
+        scan_text(
+            &self.pattern,
+            doc.text.as_bytes(),
+            &path,
+            Self::syntax_language_id(doc),
+        )
+    }
+
+    /// The language id that picks a document's comment syntax before its
+    /// path does. Only documents that are not files have one: a file is
+    /// resolved by its path, so its buffer and its copy on disk agree
+    /// whatever language the editor reports.
+    fn syntax_language_id(doc: &Document) -> Option<&str> {
+        let by_id = matches!(
+            scheme(&doc.uri).as_deref(),
+            Some("untitled" | "vscode-notebook-cell")
+        );
+        (by_id && !doc.language_id.is_empty()).then_some(doc.language_id.as_str())
     }
 
     /// Rescans an open buffer and feeds the index when auto-refresh is on or
@@ -601,6 +645,7 @@ impl Server {
         let summary = summarize(&self.view, &self.settings, active_path.as_deref());
         let mut warnings = colour_warnings(&self.settings);
         warnings.extend(self.config_warning.clone());
+        warnings.extend(self.syntax_warnings.iter().cloned());
         let bad: Vec<String> = [
             &self.settings.tree.label_format,
             &self.settings.tree.tooltip_format,
@@ -738,6 +783,7 @@ impl Server {
                 self.docs.insert(Document {
                     uri: item.uri,
                     path,
+                    language_id: item.language_id,
                     version: item.version,
                     text: item.text,
                     todos: Vec::new(),
@@ -864,7 +910,15 @@ impl Server {
             method::NAVIGATE => match Self::params::<p::NavigateParams>(r.params) {
                 Some(q) => {
                     let ranges = self.docs.get(&q.uri).and_then(|d| {
-                        navigate(d.text.as_bytes(), &self.pattern, &q.positions, q.direction)
+                        let comment_aware = self.pattern.comments.is_some();
+                        let todos = comment_aware.then(|| self.scan_buffer(d));
+                        navigate(
+                            d.text.as_bytes(),
+                            &self.pattern,
+                            todos.as_deref(),
+                            &q.positions,
+                            q.direction,
+                        )
                     });
                     ok(serde_json::to_value(p::NavigateResult { ranges }).unwrap())
                 }

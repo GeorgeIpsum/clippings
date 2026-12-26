@@ -35,7 +35,7 @@ interface Manifest {
   contributes: {
     commands: Command[];
     menus: Record<string, MenuItem[]>;
-    configuration: { title: string; properties: Record<string, Setting> }[];
+    configuration: { title: string; order: number; properties: Record<string, Setting> }[];
     views: Record<string, { id: string; when: string }[]>;
   };
 }
@@ -70,9 +70,9 @@ describe('manifest', () => {
     }
   });
 
-  it('declares 67 settings, all window scoped except server.path', () => {
+  it('declares 71 settings, all window scoped except server.path', () => {
     const keys = Object.keys(settings);
-    assert.equal(keys.length, 67);
+    assert.equal(keys.length, 71);
     for (const key of keys) {
       assert.ok(key.startsWith('clippings.'), key);
       const expected = key === 'clippings.server.path' ? 'machine-overridable' : 'window';
@@ -102,6 +102,39 @@ describe('manifest', () => {
       type: 'boolean',
       scope: 'window',
     });
+  });
+
+  it('declares the detection settings with their defaults and schema', () => {
+    assert.equal(settings['clippings.regex.commentAware']?.default, false);
+    assert.equal(settings['clippings.regex.wholeWord']?.default, false);
+    assert.deepEqual(settings['clippings.regex.wholeWordByTag']?.default, {});
+    assert.deepEqual(settings['clippings.languages.customPatterns']?.default, []);
+    const groups = manifest.contributes.configuration;
+    const regex = groups.find((g) => 'clippings.regex.regex' in g.properties);
+    for (const key of ['regex.commentAware', 'regex.wholeWord', 'regex.wholeWordByTag']) {
+      assert.ok(regex && `clippings.${key}` in regex.properties, `${key} sits in the Regex group`);
+    }
+    const languages = groups.find((g) => g.title === 'Languages');
+    assert.ok(
+      languages && 'clippings.languages.customPatterns' in languages.properties,
+      'customPatterns sits in the Languages group',
+    );
+    // Languages comes directly after Regex, and no two groups share an order.
+    assert.equal(languages?.order, (regex?.order ?? 0) + 1);
+    assert.equal(
+      groups.findIndex((g) => g.title === 'Languages'),
+      groups.findIndex((g) => g.title === 'Regex') + 1,
+    );
+    assert.equal(new Set(groups.map((g) => g.order)).size, groups.length);
+    const items = (
+      settings['clippings.languages.customPatterns'] as {
+        items: { additionalProperties: boolean; properties: Record<string, unknown> };
+      }
+    ).items;
+    assert.equal(items.additionalProperties, false);
+    assert.deepEqual(Object.keys(items.properties).sort(), [
+      'blockComments', 'extensions', 'filenameGlobs', 'filenames', 'languageIds', 'lineComments',
+    ]);
   });
 
   it('declares 39 commands in the Clippings category', () => {

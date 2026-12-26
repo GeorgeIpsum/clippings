@@ -63,6 +63,30 @@ pub enum UseBuiltInExcludes {
     FileAndSearchExcludes,
 }
 
+/// One entry of `clippings.languages.customPatterns`: the comment syntax of
+/// the files it selects. Validation happens when the syntax table is built.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct CustomPattern {
+    pub language_ids: Vec<String>,
+    pub extensions: Vec<String>,
+    pub filenames: Vec<String>,
+    pub filename_globs: Vec<String>,
+    pub line_comments: Vec<String>,
+    /// Opener and closer pairs.
+    pub block_comments: Vec<(String, String)>,
+}
+
+/// What the editor associates with one language id. Not a user setting: the
+/// client computes it for the ids that `custom_patterns` names.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct LanguageAssociation {
+    pub extensions: Vec<String>,
+    pub filenames: Vec<String>,
+    pub filename_patterns: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct CoreConfig {
@@ -90,6 +114,16 @@ pub struct CoreConfig {
     pub scan_mode: ScanMode,
     /// Not a user setting: `clippings scan --no-ignore` turns it off.
     pub respect_ignore_files: bool,
+    /// `regex.commentAware`. See `comment_aware_active` for when it applies.
+    pub comment_aware: bool,
+    /// `regex.wholeWord`.
+    pub whole_word: bool,
+    /// `regex.wholeWordByTag`: a per-tag override of the whole-word choice.
+    pub whole_word_by_tag: BTreeMap<String, bool>,
+    /// `languages.customPatterns`.
+    pub custom_patterns: Vec<CustomPattern>,
+    /// Editor associations by language id, for `CustomPattern::language_ids`.
+    pub language_associations: BTreeMap<String, LanguageAssociation>,
 }
 
 impl Default for CoreConfig {
@@ -119,6 +153,11 @@ impl Default for CoreConfig {
             excluded_workspaces: Vec::new(),
             scan_mode: ScanMode::Workspace,
             respect_ignore_files: true,
+            comment_aware: false,
+            whole_word: false,
+            whole_word_by_tag: BTreeMap::new(),
+            custom_patterns: Vec::new(),
+            language_associations: BTreeMap::new(),
         }
     }
 }
@@ -148,6 +187,26 @@ impl CoreConfig {
         out
     }
 
+    /// Whether comment-aware detection runs: the setting is on and the regex
+    /// is the default one. With any other regex the regex path runs as before.
+    pub fn comment_aware_active(&self) -> bool {
+        self.comment_aware && self.regex == DEFAULT_REGEX
+    }
+
+    /// The setting is on but has no effect, because the regex is not the default.
+    pub fn comment_aware_ignored(&self) -> bool {
+        self.comment_aware && !self.comment_aware_active()
+    }
+
+    /// Whether `tag` matches as a whole word: its `whole_word_by_tag` entry
+    /// if present, else `true` under comment-aware detection, else `whole_word`.
+    pub fn whole_word_for(&self, tag: &str) -> bool {
+        match self.whole_word_by_tag.get(tag) {
+            Some(&whole) => whole,
+            None => self.comment_aware_active() || self.whole_word,
+        }
+    }
+
     /// Group name for a tag, if `tag_groups` maps it.
     pub fn group_of(&self, tag: &str) -> Option<&str> {
         self.tag_groups
@@ -160,6 +219,50 @@ impl CoreConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn comment_aware_is_active_only_with_the_default_regex() {
+        let on = CoreConfig {
+            comment_aware: true,
+            ..Default::default()
+        };
+        assert!(on.comment_aware_active());
+        assert!(!CoreConfig::default().comment_aware_active());
+        let custom = CoreConfig {
+            comment_aware: true,
+            regex: r"($TAGS)".into(),
+            ..Default::default()
+        };
+        assert!(!custom.comment_aware_active());
+        // The setting is on but does nothing: this is what the server's info line reports.
+        assert!(custom.comment_aware_ignored());
+        assert!(!on.comment_aware_ignored() && !CoreConfig::default().comment_aware_ignored());
+        let off_custom = CoreConfig {
+            regex: r"($TAGS)".into(),
+            ..Default::default()
+        };
+        assert!(!off_custom.comment_aware_ignored());
+    }
+
+    #[test]
+    fn whole_word_formula() {
+        let mut c = CoreConfig::default();
+        assert!(!c.whole_word_for("TODO"));
+        c.whole_word = true;
+        assert!(c.whole_word_for("TODO"));
+        c.whole_word_by_tag.insert("TODO".into(), false);
+        assert!(!c.whole_word_for("TODO") && c.whole_word_for("BUG"));
+        let mut aware = CoreConfig {
+            comment_aware: true,
+            ..Default::default()
+        };
+        assert!(
+            aware.whole_word_for("BUG"),
+            "comment-aware implies whole-word"
+        );
+        aware.whole_word_by_tag.insert("BUG".into(), false);
+        assert!(!aware.whole_word_for("BUG"), "the per-tag map wins");
+    }
 
     #[test]
     fn defaults_match_todo_tree() {

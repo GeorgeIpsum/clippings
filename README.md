@@ -12,6 +12,7 @@ A Rust language server does the scanning, indexing and tree building in its own 
 - **Scan modes**: the whole workspace and open files, the workspace only, open files only, or the current file only.
 - **File watching**: changes on disk update the tree as they happen, including changes made outside the editor.
 - **Never-index list**: build output and dependency folders such as `node_modules`, `target` and `.next` are never scanned (`clippings.filtering.builtInExcludes`).
+- Optional comment-aware detection, whole-word tags and custom comment syntax per language.
 - Go to next and previous todo, reveal the current file in the tree, and export the tree to text or JSON.
 - Multi-root workspaces, Remote-SSH, WSL and dev containers: the server runs where the files are.
 
@@ -29,6 +30,10 @@ The most used settings:
 |---|---|---|
 | `clippings.general.tags` | `BUG`, `HACK`, `FIXME`, `TODO`, `XXX`, `[ ]`, `[x]` | the tags to find |
 | `clippings.regex.regex` | comment prefixes followed by `($TAGS)` | the regular expression that finds a tag |
+| `clippings.regex.commentAware` | `false` | count a tag only as the first token of a real comment for the file's language, or of a Markdown list item |
+| `clippings.regex.wholeWord` | `false` | match tags as whole words, so `BUG` does not match inside `DEBUG` |
+| `clippings.regex.wholeWordByTag` | `{}` | whole-word matching per tag, e.g. `{ "BUG": true }` |
+| `clippings.languages.customPatterns` | `[]` | comment syntax for languages Clippings does not know |
 | `clippings.highlights.customHighlight` | icons per tag | colours, icons and highlight type per tag |
 | `clippings.filtering.excludeGlobs` | `**/node_modules/*/**` | globs of files to leave out |
 | `clippings.filtering.builtInExcludes` | 25 build and dependency folders | folder names never scanned |
@@ -38,6 +43,23 @@ The most used settings:
 | `clippings.server.logLevel` | `info` | the server's log level in the Clippings output channel |
 
 Every setting is described in the Settings editor under **Extensions > Clippings**.
+
+### Comment-aware detection
+
+With `clippings.regex.commentAware` on, a tag counts only when it is the first token of a comment for the file's language, or of a Markdown list item, so `TODO = 1` in code is no longer a todo. It applies only while `clippings.regex.regex` is the default; with a custom regex the setting has no effect. Files whose language Clippings does not know are still matched by the regex. Comment-aware detection also matches tags as whole words, unless `clippings.regex.wholeWordByTag` says otherwise for a tag.
+
+`clippings.languages.customPatterns` teaches Clippings the comment syntax of a language it does not know, or corrects one it does:
+
+```json
+"clippings.regex.commentAware": true,
+"clippings.regex.wholeWordByTag": { "BUG": true },
+"clippings.languages.customPatterns": [
+  { "languageIds": ["bicep"], "extensions": ["bicep"], "lineComments": ["//"], "blockComments": [["/*", "*/"]] },
+  { "filenames": ["Justfile"], "filenameGlobs": ["*.just"], "lineComments": ["#"] }
+]
+```
+
+A `languageIds` entry applies to files on disk through the file associations of the extensions installed where Clippings runs, and through `files.associations`. In a remote window (SSH, WSL, containers) a language extension installed only on the local side is not seen, so name the files with `extensions`, `filenames` or `filenameGlobs` there.
 
 ## Platforms
 

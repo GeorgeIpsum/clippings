@@ -3,6 +3,7 @@
 
 import type { Settings } from '../protocol';
 import { effectiveView } from './configuration';
+import { configuredLanguageIds } from './languages';
 
 export interface Push {
   before: Settings;
@@ -19,6 +20,15 @@ export function replacesTree({ before, after }: Push): boolean {
   return (
     (Object.keys(a) as (keyof typeof a)[]).some((k) => a[k] !== b[k]) || before.tree.scanMode !== after.tree.scanMode
   );
+}
+
+/**
+ * Whether the configuration depends on which extensions are installed: a
+ * custom pattern names a language id, so `languageAssociations` was read from
+ * their manifests and has to be read again when they change.
+ */
+export function usesLanguageIds(settings: Settings): boolean {
+  return configuredLanguageIds(settings.languages).length > 0;
 }
 
 export class ConfigurationSync {

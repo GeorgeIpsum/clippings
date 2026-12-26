@@ -105,7 +105,7 @@ describe('server lifecycle', () => {
       [
         '#!/bin/sh',
         'if [ "$1" = probe ]; then',
-        '  echo \'{"version":"0.0.0","target":"fake","protocolVersion":1}\'',
+        '  echo \'{"version":"0.0.0","target":"fake","protocolVersion":2}\'',
         '  exit 0',
         'fi',
         'head -c 1 > /dev/null',
@@ -151,7 +151,7 @@ describe('server lifecycle', () => {
       [
         '#!/bin/sh',
         'if [ "$1" = probe ]; then',
-        '  echo \'{"version":"0.0.0","target":"fake","protocolVersion":1}\'',
+        '  echo \'{"version":"0.0.0","target":"fake","protocolVersion":2}\'',
         '  exit 0',
         'fi',
         `echo $$ >> '${pids}'`,
@@ -473,7 +473,7 @@ function fakeServer(dir: string, lsp: string[]): string {
     [
       '#!/bin/sh',
       'if [ "$1" = probe ]; then',
-      '  echo \'{"version":"0.0.0","target":"fake","protocolVersion":1}\'',
+      '  echo \'{"version":"0.0.0","target":"fake","protocolVersion":2}\'',
       '  exit 0',
       'fi',
       ...lsp,

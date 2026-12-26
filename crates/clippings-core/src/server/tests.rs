@@ -64,7 +64,7 @@ fn write(path: &Path, text: &str) {
 fn server(root: &Path, settings: Value, fs: Arc<dyn Fs>) -> (Server, Receiver<Message>) {
     let params: InitializeParams = serde_json::from_value(json!({
         "workspaceFolders": [{ "uri": file_uri(root), "name": "w" }],
-        "initializationOptions": { "protocolVersion": 1, "settings": settings },
+        "initializationOptions": { "protocolVersion": 2, "settings": settings },
     }))
     .unwrap();
     let (tx, rx) = unbounded();
@@ -133,7 +133,7 @@ fn todo_file(path: PathBuf, after: &str) -> FileResult {
     let text = format!("// TODO {after}\n");
     let pattern = pattern::build(&crate::config::CoreConfig::default()).unwrap();
     FileResult {
-        todos: scan_text(&pattern, text.as_bytes(), &path.to_string_lossy()),
+        todos: scan_text(&pattern, text.as_bytes(), &path.to_string_lossy(), None),
         path,
     }
 }
@@ -518,6 +518,37 @@ fn open(s: &mut Server, uri: &str, text: &str, now: Instant) {
     );
 }
 
+fn open_as(s: &mut Server, uri: &str, language_id: &str, text: &str, now: Instant) {
+    s.handle_notification(
+        notification(
+            method::DID_OPEN,
+            json!({ "textDocument": { "uri": uri, "languageId": language_id, "version": 1, "text": text } }),
+        ),
+        now,
+    );
+}
+
+/// The `after` of each todo of an open document's last scan.
+fn doc_afters(s: &Server, uri: &str) -> Vec<String> {
+    let doc = s.docs.get(uri).expect("open document");
+    doc.todos.iter().map(|t| t.after.clone()).collect()
+}
+
+/// Runs a full rescan to its end.
+fn rescan(s: &mut Server) {
+    s.full_rescan();
+    let w = next_walk(s);
+    s.handle_work(w, Instant::now());
+}
+
+fn warnings(s: &Server) -> Vec<String> {
+    s.last_status.as_ref().expect("a status").warnings.clone()
+}
+
+fn configure(s: &mut Server, settings: Value) {
+    s.handle_notification(notification(method::CONFIGURE, settings), Instant::now());
+}
+
 /// Paths from the top of the tree to the todos of `uri`.
 fn found(s: &mut Server, uri: &str) -> usize {
     let r = s.handle_request(Request::new(
@@ -778,7 +809,7 @@ fn switching_the_scan_mode_re_registers_watchers() {
     let params: InitializeParams = serde_json::from_value(json!({
         "workspaceFolders": [{ "uri": file_uri(&root), "name": "w" }],
         "capabilities": { "workspace": { "didChangeWatchedFiles": { "dynamicRegistration": true } } },
-        "initializationOptions": { "protocolVersion": 1, "settings": { "tree": { "scanAtStartup": false } } },
+        "initializationOptions": { "protocolVersion": 2, "settings": { "tree": { "scanAtStartup": false } } },
     }))
     .unwrap();
     let (tx, rx) = unbounded();
@@ -836,4 +867,267 @@ fn the_first_status_precedes_the_first_styles_reset() {
             "scanAtStartup {scan_at_startup}: {methods:?}"
         );
     }
+}
+
+#[test]
+fn an_untitled_document_resolves_its_syntax_by_language_id() {
+    let (_t, root) = workspace();
+    let (mut s, _rx) = server(
+        &root,
+        json!({ "regex": { "commentAware": true } }),
+        Arc::new(NativeFs),
+    );
+    let now = Instant::now();
+    let text = "# TODO py\n// TODO not python\n";
+    open_as(&mut s, "untitled:Untitled-1", "python", text, now);
+    assert_eq!(doc_afters(&s, "untitled:Untitled-1"), vec!["py"]);
+    open_as(&mut s, "untitled:Untitled-2", "typescript", text, now);
+    assert_eq!(doc_afters(&s, "untitled:Untitled-2"), vec!["not python"]);
+}
+
+#[test]
+fn a_notebook_cell_resolves_by_its_cell_language() {
+    let (_t, root) = workspace();
+    let (mut s, _rx) = server(
+        &root,
+        json!({ "regex": { "commentAware": true } }),
+        Arc::new(NativeFs),
+    );
+    let uri = "vscode-notebook-cell:/w/nb.ipynb#c1";
+    open_as(
+        &mut s,
+        uri,
+        "python",
+        "# TODO cell\n// TODO no\n",
+        Instant::now(),
+    );
+    assert_eq!(doc_afters(&s, uri), vec!["cell"]);
+}
+
+#[test]
+fn an_untitled_document_with_a_path_keeps_its_path_syntax() {
+    let (_t, root) = workspace();
+    let now = Instant::now();
+    let uri = "untitled:/w/new.ts";
+    for language_id in ["typescript", "plaintext"] {
+        let (mut s, _rx) = server(&root, json!({}), Arc::new(NativeFs));
+        open_as(&mut s, uri, language_id, "/* TODO x */\n", now);
+        assert_eq!(doc_afters(&s, uri), vec!["x"], "{language_id}");
+    }
+    // An id that resolves wins over the path.
+    let (mut s, _rx) = server(
+        &root,
+        json!({ "regex": { "commentAware": true } }),
+        Arc::new(NativeFs),
+    );
+    open_as(&mut s, uri, "python", "# TODO py\n// TODO no\n", now);
+    assert_eq!(doc_afters(&s, uri), vec!["py"]);
+}
+
+#[test]
+fn an_untitled_markdown_document_keeps_its_list_items() {
+    let (_t, root) = workspace();
+    let (mut s, _rx) = server(
+        &root,
+        json!({ "regex": { "commentAware": true } }),
+        Arc::new(NativeFs),
+    );
+    for (uri, language_id) in [
+        ("untitled:/w/new.mdx", "mdx"),
+        ("untitled:/w/new.md", "plaintext"),
+        ("untitled:Untitled-1", "markdown"),
+    ] {
+        open_as(&mut s, uri, language_id, "- [ ] task\n", Instant::now());
+        assert_eq!(doc_afters(&s, uri), vec!["task"], "{uri} {language_id}");
+    }
+}
+
+#[test]
+fn navigation_resolves_an_untitled_document_as_its_scan_does() {
+    let (_t, root) = workspace();
+    let (mut s, _rx) = server(
+        &root,
+        json!({ "regex": { "commentAware": true } }),
+        Arc::new(NativeFs),
+    );
+    let uri = "untitled:Untitled-1";
+    open_as(
+        &mut s,
+        uri,
+        "python",
+        "# TODO py\n// TODO not python\n# TODO again\n",
+        Instant::now(),
+    );
+    let r = s.handle_request(Request::new(
+        RequestId::from(1),
+        method::NAVIGATE.to_string(),
+        json!({
+            "uri": uri,
+            "positions": [{ "line": 0, "character": 0 }],
+            "direction": "next",
+        }),
+    ));
+    let ranges = r.response_result.unwrap()["ranges"].clone();
+    assert_eq!(ranges[0]["start"]["line"], 2, "{ranges}");
+}
+
+#[test]
+fn disk_and_buffer_agree_for_a_custom_language_id() {
+    let (_t, root) = workspace();
+    let path = root.join("main.bicep");
+    let text = "// TODO infra\nTODO = 1\n# TODO hash\n";
+    write(&path, text);
+    let (mut s, _rx) = server(
+        &root,
+        json!({
+            "regex": { "commentAware": true },
+            "languages": { "customPatterns": [{ "languageIds": ["bicep"], "lineComments": ["//"] }] },
+            "languageAssociations": {
+                "bicep": { "extensions": [".bicep"], "filenames": [], "filenamePatterns": [] },
+            },
+        }),
+        Arc::new(NativeFs),
+    );
+    rescan(&mut s);
+    assert_eq!(afters(&s, &path), Some(vec!["infra".to_string()]));
+    // The editor may report any language id for the buffer of a file on disk.
+    let uri = file_uri(&path);
+    open_as(&mut s, &uri, "plaintext", text, Instant::now());
+    assert_eq!(doc_afters(&s, &uri), vec!["infra"]);
+    let next = |s: &mut Server| {
+        let r = s.handle_request(Request::new(
+            RequestId::from(1),
+            method::NAVIGATE.to_string(),
+            json!({
+                "uri": uri,
+                "positions": [{ "line": 1, "character": 0 }],
+                "direction": "next",
+            }),
+        ));
+        r.response_result.unwrap()["ranges"].clone()
+    };
+    let by_path = next(&mut s);
+    // An id with a syntax of its own must not win over the path either:
+    // as python the `#` line would be the todo and the `//` line would not.
+    open_as(&mut s, &uri, "python", text, Instant::now());
+    assert_eq!(doc_afters(&s, &uri), vec!["infra"]);
+    assert_eq!(next(&mut s), by_path);
+}
+
+#[test]
+fn a_bad_custom_entry_is_a_status_warning_and_the_others_apply() {
+    let (_t, root) = workspace();
+    let path = root.join("x.zz");
+    write(&path, "%% TODO kept\n");
+    let good = json!({ "extensions": ["zz"], "lineComments": ["%%"] });
+    let (mut s, _rx) = server(
+        &root,
+        json!({
+            "regex": { "commentAware": true },
+            "languages": { "customPatterns": [{ "extensions": ["a"] }, good] },
+        }),
+        Arc::new(NativeFs),
+    );
+    rescan(&mut s);
+    let bad = "languages.customPatterns[0]: no lineComments or blockComments".to_string();
+    assert!(warnings(&s).contains(&bad), "{:?}", warnings(&s));
+    assert_eq!(afters(&s, &path), Some(vec!["kept".to_string()]));
+
+    configure(
+        &mut s,
+        json!({
+            "regex": { "commentAware": true },
+            "languages": { "customPatterns": [good] },
+        }),
+    );
+    assert_eq!(warnings(&s), Vec::<String>::new());
+}
+
+#[test]
+fn syntax_warnings_follow_the_configuration_even_when_the_regex_is_broken() {
+    let (_t, root) = workspace();
+    let (mut s, _rx) = server(
+        &root,
+        json!({ "languages": { "customPatterns": [{ "extensions": ["a"] }] } }),
+        Arc::new(NativeFs),
+    );
+    s.send_status();
+    let about_entry = |s: &Server| -> Vec<String> {
+        warnings(s)
+            .into_iter()
+            .filter(|w| w.starts_with("languages.customPatterns[0]"))
+            .collect()
+    };
+    assert_eq!(
+        about_entry(&s),
+        vec!["languages.customPatterns[0]: no lineComments or blockComments"]
+    );
+
+    configure(
+        &mut s,
+        json!({ "regex": { "regex": "(" }, "languages": { "customPatterns": [] } }),
+    );
+    assert!(s.last_status.as_ref().unwrap().error.is_some());
+    assert_eq!(about_entry(&s), Vec::<String>::new());
+
+    configure(
+        &mut s,
+        json!({
+            "regex": { "regex": "(" },
+            "languages": { "customPatterns": [{ "lineComments": ["#"] }] },
+        }),
+    );
+    assert!(s.last_status.as_ref().unwrap().error.is_some());
+    assert_eq!(
+        about_entry(&s),
+        vec!["languages.customPatterns[0]: no languageIds, extensions, filenames or filenameGlobs"]
+    );
+}
+
+#[test]
+fn the_ignored_comment_aware_flag_is_set_once_per_change() {
+    let (_t, root) = workspace();
+    let (mut s, _rx) = server(
+        &root,
+        json!({ "regex": { "commentAware": true } }),
+        Arc::new(NativeFs),
+    );
+    assert!(!s.comment_aware_ignored);
+
+    // This is the configure that logs the line.
+    configure(
+        &mut s,
+        json!({ "regex": { "commentAware": true, "regex": "($TAGS)" } }),
+    );
+    assert!(s.comment_aware_ignored);
+
+    // A workspace-folder change rebuilds the scan state again; the flag
+    // being already set, nothing is logged.
+    let other = tempfile::tempdir().unwrap();
+    let added = dunce::canonicalize(other.path()).unwrap();
+    s.handle_notification(
+        notification(
+            method::DID_CHANGE_WORKSPACE_FOLDERS,
+            json!({ "event": {
+                "added": [{ "uri": file_uri(&added), "name": "w2" }],
+                "removed": [],
+            } }),
+        ),
+        Instant::now(),
+    );
+    assert!(s.comment_aware_ignored);
+
+    configure(&mut s, json!({ "regex": { "commentAware": true } }));
+    assert!(!s.comment_aware_ignored);
+}
+
+#[test]
+fn a_server_started_with_an_ignored_comment_aware_flag_has_it_set() {
+    let (_t, root) = workspace();
+    let (s, _rx) = server(
+        &root,
+        json!({ "regex": { "commentAware": true, "regex": "($TAGS)" } }),
+        Arc::new(NativeFs),
+    );
+    assert!(s.comment_aware_ignored);
 }

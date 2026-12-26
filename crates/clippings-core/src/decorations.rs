@@ -196,7 +196,7 @@ mod tests {
         }
         f(&mut s);
         let p = build(&s.core()).unwrap();
-        let todos = scan_text(&p, text.as_bytes(), "a.ts");
+        let todos = scan_text(&p, text.as_bytes(), "a.ts", None);
         decorate(text.as_bytes(), &todos, &s, &p)
     }
 
@@ -305,7 +305,7 @@ mod tests {
             .custom_highlight
             .insert("alice".into(), Attributes::default());
         let p = build(&s.core()).unwrap();
-        let todos = scan_text(&p, text, "a.ts");
+        let todos = scan_text(&p, text, "a.ts", None);
         assert_eq!(todos[0].sub_tag.as_deref(), Some("alice"));
         let d = decorate(text, &todos, &s, &p);
         // Each invalid byte is one UTF-16 unit: "// TODO " is 8, the three bytes
@@ -393,11 +393,37 @@ mod tests {
         let p = build(&s.core()).unwrap();
         assert!(p.capture_regex_cached().is_none(), "compiled lazily");
         let text = b"caf\xe9 // TODO fix\n";
-        let todos = scan_text(&p, text, "a.ts");
+        let todos = scan_text(&p, text, "a.ts", None);
         let d = decorate(text, &todos, &s, &p);
         assert_eq!(d["TODO"], vec![r(0, 12, 0, 16)]);
         let first: *const CaptureRegex = p.capture_regex_cached().expect("cached");
         decorate(text, &todos, &s, &p);
         assert!(std::ptr::eq(first, p.capture_regex_cached().unwrap()));
+    }
+
+    #[test]
+    fn a_comment_path_todo_the_regex_does_not_match_gets_no_capture_groups() {
+        let ranges = |text: &str, path: &str, comment_aware: bool| {
+            let mut s = Settings::default();
+            s.regex.comment_aware = comment_aware;
+            s.highlights.custom_highlight.insert(
+                "TODO".into(),
+                Attributes {
+                    kind: Some("capture-groups:1,3".into()),
+                    ..Default::default()
+                },
+            );
+            let p = build(&s.core()).unwrap();
+            let todos = scan_text(&p, text.as_bytes(), path, None);
+            (todos.len(), decorate(text.as_bytes(), &todos, &s, &p))
+        };
+        // The continuation line is a todo, but the default regex does not match there.
+        let (todos, d) = ranges("/**\n * TODO javadoc\n */\n// TODO plain\n", "A.java", true);
+        assert_eq!(todos, 2);
+        assert_eq!(d["TODO"], vec![r(3, 0, 3, 2), r(3, 3, 3, 7)]);
+        // A decorated leader starts where the regex starts, so its groups do not move.
+        let (_, on) = ranges("/// TODO doc\n", "a.rs", true);
+        assert_eq!(on, ranges("/// TODO doc\n", "a.rs", false).1);
+        assert_eq!(on["TODO"], vec![r(0, 1, 0, 3), r(0, 4, 0, 8)]);
     }
 }
