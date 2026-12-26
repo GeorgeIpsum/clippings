@@ -1180,7 +1180,7 @@ fn publish_of(
     )
 }
 
-fn configure(s: &mut Server, settings: Value, now: Instant) {
+fn configure_at(s: &mut Server, settings: Value, now: Instant) {
     s.handle_notification(notification(method::CONFIGURE, settings), now);
 }
 
@@ -1316,7 +1316,7 @@ fn a_document_that_is_no_longer_admitted_loses_its_diagnostics() {
 
     let mut settings = problems_open_files();
     settings["filtering"] = json!({ "excludeGlobs": ["src/**"] });
-    configure(&mut s, settings, now);
+    configure_at(&mut s, settings, now);
     s.tick(now);
     assert_eq!(published(&rx), vec![publish_of(&uri, Some(1), &[])]);
     assert!(s.problems.is_empty());
@@ -1336,7 +1336,7 @@ fn turning_problems_on_publishes_for_documents_already_open() {
     s.tick(now);
     assert_eq!(published(&rx), vec![]);
 
-    configure(&mut s, problems_open_files(), now);
+    configure_at(&mut s, problems_open_files(), now);
     s.tick(now);
     assert_eq!(published(&rx), vec![publish_of(&uri, Some(1), &["one"])]);
 }
@@ -1662,11 +1662,11 @@ fn a_severity_change_republishes_unopened_files_without_a_rescan() {
             json!({ "FIXME": { "problemSeverity": severity } });
         settings
     };
-    configure(&mut s, with_severity("none"), Instant::now());
+    configure_at(&mut s, with_severity("none"), Instant::now());
     settle(&mut s);
     assert_eq!(published(&rx), vec![publish_of(&b, None, &[])]);
 
-    configure(&mut s, with_severity("error"), Instant::now());
+    configure_at(&mut s, with_severity("error"), Instant::now());
     settle(&mut s);
     let raw = published_raw(&rx);
     assert_eq!(summary(&raw), vec![publish_of(&b, None, &["beta"])]);
@@ -1688,7 +1688,7 @@ fn switching_to_none_clears_everything_and_stops_the_timer() {
         vec![publish_of(untitled, Some(1), &["loose"])]
     );
 
-    configure(
+    configure_at(
         &mut s,
         json!({ "highlights": { "highlightDelay": 0 } }),
         Instant::now(),
@@ -1808,7 +1808,7 @@ fn switching_to_none_drops_the_cap_warning_when_nothing_was_published() {
     assert_eq!(published(&rx), vec![]);
     assert!(s.problems_capped);
 
-    configure(
+    configure_at(
         &mut s,
         json!({ "highlights": { "highlightDelay": 0 } }),
         Instant::now(),
@@ -2016,7 +2016,7 @@ fn leaving_the_workspace_scope_during_a_recovery_clears_unopened_files() {
     let (_t, root) = workspace();
     let (mut s, rx, b, a) = walked_workspace(&root, problems_workspace());
     s.recover(Instant::now());
-    configure(&mut s, problems_open_files(), Instant::now());
+    configure_at(&mut s, problems_open_files(), Instant::now());
     settle(&mut s);
     assert!(s.problems_hold, "the walk has not landed");
     assert_eq!(
