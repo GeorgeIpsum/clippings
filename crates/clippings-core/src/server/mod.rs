@@ -396,10 +396,21 @@ impl Server {
         if !doc.admitted {
             return Vec::new();
         }
+        self.scan_buffer(doc)
+    }
+
+    /// Scans an open document, admitted or not. The one place that chooses how
+    /// a document's text is scanned: the tree, the decorations and navigation
+    /// all go through it.
+    fn scan_buffer(&self, doc: &Document) -> Vec<crate::model::Todo> {
+        let path = match &doc.path {
+            Some(path) => path.to_string_lossy(),
+            None => doc.uri.as_str().into(),
+        };
         scan_text(
             &self.pattern,
             doc.text.as_bytes(),
-            &Self::syntax_path(doc),
+            &path,
             Self::syntax_language_id(doc),
         )
     }
@@ -414,15 +425,6 @@ impl Server {
             Some("untitled" | "vscode-notebook-cell")
         );
         (by_id && !doc.language_id.is_empty()).then_some(doc.language_id.as_str())
-    }
-
-    /// The path that picks a document's comment syntax: the scan and
-    /// navigation must resolve the same one.
-    fn syntax_path(doc: &Document) -> String {
-        doc.path
-            .as_ref()
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_else(|| doc.uri.clone())
     }
 
     /// Rescans an open buffer and feeds the index when auto-refresh is on or
@@ -908,11 +910,12 @@ impl Server {
             method::NAVIGATE => match Self::params::<p::NavigateParams>(r.params) {
                 Some(q) => {
                     let ranges = self.docs.get(&q.uri).and_then(|d| {
+                        let comment_aware = self.pattern.comments.is_some();
+                        let todos = comment_aware.then(|| self.scan_buffer(d));
                         navigate(
                             d.text.as_bytes(),
                             &self.pattern,
-                            &Self::syntax_path(d),
-                            Self::syntax_language_id(d),
+                            todos.as_deref(),
                             &q.positions,
                             q.direction,
                         )

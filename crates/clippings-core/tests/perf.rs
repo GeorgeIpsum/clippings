@@ -151,7 +151,7 @@ fn whole_word_navigation_with_an_open_ended_regex_within_ten_times_the_regex_tim
         let mut times = Vec::new();
         for _ in 0..15 {
             let start = Instant::now();
-            let hit = navigate(text.as_bytes(), &p, "a.ts", None, &cursor, Direction::Next);
+            let hit = navigate(text.as_bytes(), &p, None, &cursor, Direction::Next);
             times.push(start.elapsed().as_secs_f64() * 1000.0);
             assert_eq!(hit.unwrap()[0].start.line, 3_001);
         }

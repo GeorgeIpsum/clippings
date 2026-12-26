@@ -1,8 +1,8 @@
 //! Go to next and previous todo in an open buffer (spec section 5.15).
 
+use crate::model::Todo;
 use crate::pattern::ScanPattern;
 use crate::position::{LineIndex, Position, Range};
-use crate::scanner::scan_text;
 use grep_matcher::Matcher;
 use serde::{Deserialize, Serialize};
 
@@ -15,26 +15,21 @@ pub enum Direction {
 
 /// One target range per cursor, or `None` when any cursor has no match.
 ///
-/// `path` and `language_id` are the document's, as [`scan_text`] takes them:
-/// under comment-aware detection the targets are the todos of the scan, so
-/// navigation agrees with the tree and the decorations.
+/// The targets are `todos`, in text order, when given, else the matches of the
+/// main regex. Under comment-aware detection the caller gives the todos of its
+/// own scan of the document, so that navigation agrees with the tree and the
+/// decorations and never chooses a comment syntax itself.
 pub fn navigate(
     text: &[u8],
     pattern: &ScanPattern,
-    path: &str,
-    language_id: Option<&str>,
+    todos: Option<&[Todo]>,
     cursors: &[Position],
     direction: Direction,
 ) -> Option<Vec<Range>> {
     let li = LineIndex::new(text);
     let mut matches: Vec<(usize, usize)> = Vec::new();
-    if pattern.comments.is_some() {
-        // Todos come in text order, as the regex matches below do.
-        matches.extend(
-            scan_text(pattern, text, path, language_id)
-                .iter()
-                .map(|t| (li.offset(t.start), li.offset(t.end))),
-        );
+    if let Some(todos) = todos {
+        matches.extend(todos.iter().map(|t| (li.offset(t.start), li.offset(t.end))));
     } else {
         let _ = pattern.matcher.find_iter(text, |m| {
             if m.start() != m.end() {
@@ -66,6 +61,7 @@ mod tests {
     use super::*;
     use crate::config::CoreConfig;
     use crate::pattern::build;
+    use crate::scanner::scan_text;
 
     const TEXT: &[u8] = b"a // TODO one\nb\n// FIXME two\n";
 
@@ -76,16 +72,16 @@ mod tests {
     #[test]
     fn next_skips_a_match_at_the_cursor() {
         let pat = build(&CoreConfig::default()).unwrap();
-        let r = navigate(TEXT, &pat, "a.ts", None, &[p(0, 2)], Direction::Next).unwrap();
+        let r = navigate(TEXT, &pat, None, &[p(0, 2)], Direction::Next).unwrap();
         assert_eq!(r[0].start, p(2, 0));
-        let r = navigate(TEXT, &pat, "a.ts", None, &[p(0, 0)], Direction::Next).unwrap();
+        let r = navigate(TEXT, &pat, None, &[p(0, 0)], Direction::Next).unwrap();
         assert_eq!(r[0].start, p(0, 2));
     }
 
     #[test]
     fn previous_and_no_wrap() {
         let pat = build(&CoreConfig::default()).unwrap();
-        let r = navigate(TEXT, &pat, "a.ts", None, &[p(2, 0)], Direction::Previous).unwrap();
+        let r = navigate(TEXT, &pat, None, &[p(2, 0)], Direction::Previous).unwrap();
         assert_eq!(
             r[0],
             Range {
@@ -93,17 +89,9 @@ mod tests {
                 end: p(0, 9)
             }
         );
-        assert!(navigate(TEXT, &pat, "a.ts", None, &[p(2, 5)], Direction::Next).is_none());
+        assert!(navigate(TEXT, &pat, None, &[p(2, 5)], Direction::Next).is_none());
         assert!(
-            navigate(
-                TEXT,
-                &pat,
-                "a.ts",
-                None,
-                &[p(0, 0), p(2, 5)],
-                Direction::Next
-            )
-            .is_none(),
+            navigate(TEXT, &pat, None, &[p(0, 0), p(2, 5)], Direction::Next).is_none(),
             "all or nothing"
         );
     }
@@ -111,10 +99,10 @@ mod tests {
     #[test]
     fn previous_skips_the_match_around_the_cursor() {
         let pat = build(&CoreConfig::default()).unwrap();
-        assert!(navigate(TEXT, &pat, "a.ts", None, &[p(0, 6)], Direction::Previous).is_none());
-        let r = navigate(TEXT, &pat, "a.ts", None, &[p(2, 4)], Direction::Previous).unwrap();
+        assert!(navigate(TEXT, &pat, None, &[p(0, 6)], Direction::Previous).is_none());
+        let r = navigate(TEXT, &pat, None, &[p(2, 4)], Direction::Previous).unwrap();
         assert_eq!(r[0].start, p(0, 2));
-        let r = navigate(TEXT, &pat, "a.ts", None, &[p(0, 9)], Direction::Previous).unwrap();
+        let r = navigate(TEXT, &pat, None, &[p(0, 9)], Direction::Previous).unwrap();
         assert_eq!(r[0].start, p(0, 2), "a match ending at the cursor counts");
     }
 
@@ -122,7 +110,7 @@ mod tests {
     fn no_matches_means_no_move() {
         let pat = build(&CoreConfig::default()).unwrap();
         for d in [Direction::Next, Direction::Previous] {
-            assert!(navigate(b"a\nb\n", &pat, "a.ts", None, &[p(1, 0)], d).is_none());
+            assert!(navigate(b"a\nb\n", &pat, None, &[p(1, 0)], d).is_none());
         }
     }
 
@@ -145,7 +133,7 @@ mod tests {
             end: todos[0].end,
         };
         assert_eq!(target.start.line, 2);
-        let go = |from, d| navigate(text, &pat, "A.java", None, &[from], d);
+        let go = |from, d| navigate(text, &pat, Some(&todos), &[from], d);
         for from in [p(0, 0), p(0, 5)] {
             assert_eq!(go(from, Direction::Next).unwrap()[0], target);
         }
@@ -163,27 +151,13 @@ mod tests {
         let pat = aware();
         // An unknown language falls back to the regex, in the scan and here.
         let text = b"# TODO one\n// TODO two\n";
-        let r = navigate(
-            text,
-            &pat,
-            "x.unknown",
-            None,
-            &[p(1, 5)],
-            Direction::Previous,
-        );
+        let todos = scan_text(&pat, text, "x.unknown", None);
+        let r = navigate(text, &pat, Some(&todos), &[p(1, 5)], Direction::Previous);
         assert_eq!(r.unwrap()[0].start, p(0, 0));
         // A language id picks the syntax of a document without a usable path.
         let text = b"x = 1 # TODO py\n// TODO not python\n";
-        let go = |from| {
-            navigate(
-                text,
-                &pat,
-                "untitled:Untitled-1",
-                Some("python"),
-                &[from],
-                Direction::Next,
-            )
-        };
+        let todos = scan_text(&pat, text, "untitled:Untitled-1", Some("python"));
+        let go = |from| navigate(text, &pat, Some(&todos), &[from], Direction::Next);
         assert_eq!(go(p(0, 0)).unwrap()[0].start, p(0, 6));
         assert!(go(p(0, 7)).is_none());
     }
