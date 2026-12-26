@@ -198,7 +198,7 @@ fn without_line_terminators(hir: Hir) -> Hir {
         }
         HirKind::Class(hir::Class::Bytes(mut class)) => {
             class.difference(&hir::ClassBytes::new(
-                [b'\r', b'\n'].map(|b| hir::ClassBytesRange::new(b, b)),
+                (*b"\r\n").map(|b| hir::ClassBytesRange::new(b, b)),
             ));
             Hir::class(hir::Class::Bytes(class))
         }
