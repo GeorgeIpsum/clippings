@@ -572,7 +572,7 @@ fn doc_afters(s: &Server, uri: &str) -> Vec<String> {
 
 /// Runs a full rescan to its end.
 fn rescan(s: &mut Server) {
-    s.full_rescan();
+    s.full_rescan(ScanTrigger::Refresh, Instant::now());
     let w = next_walk(s);
     s.handle_work(w, Instant::now());
 }
@@ -998,15 +998,18 @@ fn navigation_resolves_an_untitled_document_as_its_scan_does() {
         "# TODO py\n// TODO not python\n# TODO again\n",
         Instant::now(),
     );
-    let r = s.handle_request(Request::new(
-        RequestId::from(1),
-        method::NAVIGATE.to_string(),
-        json!({
-            "uri": uri,
-            "positions": [{ "line": 0, "character": 0 }],
-            "direction": "next",
-        }),
-    ));
+    let r = s.handle_request(
+        Request::new(
+            RequestId::from(1),
+            method::NAVIGATE.to_string(),
+            json!({
+                "uri": uri,
+                "positions": [{ "line": 0, "character": 0 }],
+                "direction": "next",
+            }),
+        ),
+        Instant::now(),
+    );
     let ranges = r.response_result.unwrap()["ranges"].clone();
     assert_eq!(ranges[0]["start"]["line"], 2, "{ranges}");
 }
@@ -1035,15 +1038,18 @@ fn disk_and_buffer_agree_for_a_custom_language_id() {
     open_as(&mut s, &uri, "plaintext", text, Instant::now());
     assert_eq!(doc_afters(&s, &uri), vec!["infra"]);
     let next = |s: &mut Server| {
-        let r = s.handle_request(Request::new(
-            RequestId::from(1),
-            method::NAVIGATE.to_string(),
-            json!({
-                "uri": uri,
-                "positions": [{ "line": 1, "character": 0 }],
-                "direction": "next",
-            }),
-        ));
+        let r = s.handle_request(
+            Request::new(
+                RequestId::from(1),
+                method::NAVIGATE.to_string(),
+                json!({
+                    "uri": uri,
+                    "positions": [{ "line": 1, "character": 0 }],
+                    "direction": "next",
+                }),
+            ),
+            Instant::now(),
+        );
         r.response_result.unwrap()["ranges"].clone()
     };
     let by_path = next(&mut s);
@@ -1480,7 +1486,7 @@ fn settle(s: &mut Server) {
 
 /// Walks the workspace, applies the result and runs the timers.
 fn walked(s: &mut Server) {
-    s.full_rescan();
+    s.full_rescan(ScanTrigger::Refresh, Instant::now());
     let w = next_walk(s);
     s.handle_work(w, Instant::now());
     settle(s);

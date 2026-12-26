@@ -1,6 +1,6 @@
 import * as assert from 'node:assert/strict';
 import { DEFAULT_BUTTONS } from '../../config/clientSettings';
-import type { ScanDiagnosticsResult, Settings } from '../../protocol';
+import { PROTOCOL_VERSION, type ScanDiagnosticsResult, type Settings } from '../../protocol';
 import {
   buildSnapshot,
   clientFacts,
@@ -13,7 +13,7 @@ import { settleWithin } from '../../server/settle';
 
 const extension: ExtensionFacts = {
   version: '0.2.0',
-  protocolVersion: 1,
+  protocolVersion: PROTOCOL_VERSION,
   vscodeVersion: '1.96.0',
   platform: 'darwin',
   arch: 'arm64',
@@ -46,7 +46,7 @@ const serverProcess: ServerProcessInfo = {
 
 const server: ScanDiagnosticsResult = {
   version: '0.2.0',
-  protocolVersion: 1,
+  protocolVersion: PROTOCOL_VERSION,
   instance: '1092-18f3',
   pid: 4242,
   os: 'macos',
