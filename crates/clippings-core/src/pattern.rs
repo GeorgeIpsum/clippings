@@ -7,6 +7,8 @@ use crate::decorations::CaptureRegex;
 use crate::CoreError;
 use grep_matcher::{Match, Matcher, NoCaptures, NoError};
 use grep_regex::{ErrorKind, RegexMatcher, RegexMatcherBuilder};
+use regex_automata::{meta, util::syntax, Anchored, Input};
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 pub const TAGS_TOKEN: &str = "($TAGS)";
@@ -134,7 +136,7 @@ impl FancyMatcher {
     fn search(
         &self,
         haystack: &[u8],
-        range: std::ops::Range<usize>,
+        range: Range<usize>,
     ) -> fancy_regex::Result<Option<(usize, usize)>> {
         let input = fancy_regex::RegexInput::new(haystack).range(range);
         Ok(self.re.find_input(input)?.map(|m| (m.start(), m.end())))
@@ -182,9 +184,134 @@ impl Matcher for FancyMatcher {
     }
 }
 
+/// A pattern tried at one offset of a text, seeing the text on both sides of
+/// it. This is the one check of a whole-word tag's boundaries: Unicode `\b`
+/// makes a search leave the fast engine at every non-ASCII byte, so it is
+/// kept out of everything that runs over whole lines.
+#[derive(Clone, Debug)]
+struct PatternAt(meta::Regex);
+
+impl PatternAt {
+    /// Compiles `source` as [`grep_builder`] does, but for the line
+    /// terminators, which it may match.
+    fn new(cfg: &CoreConfig, source: &str) -> Result<PatternAt, CoreError> {
+        meta::Regex::builder()
+            .syntax(
+                syntax::Config::new()
+                    .utf8(false)
+                    .multi_line(true)
+                    .case_insensitive(!cfg.regex_case_sensitive)
+                    .dot_matches_new_line(dot_matches_new_line(cfg))
+                    .crlf(true),
+            )
+            .configure(
+                meta::Regex::config()
+                    .utf8_empty(false)
+                    // As in grep-regex, so that what compiles there does here.
+                    .nfa_size_limit(Some(100 * (1 << 20))),
+            )
+            .build(source)
+            .map(PatternAt)
+            .map_err(|e| CoreError::InvalidRegex(format!("tags: {e}")))
+    }
+
+    /// The end of the match that starts at `range.start` and ends within `range`.
+    fn end(&self, text: &[u8], range: Range<usize>) -> Option<usize> {
+        let input = Input::new(text).range(range).anchored(Anchored::Yes);
+        self.0.search_half(&input).map(|m| m.offset())
+    }
+}
+
+/// How many candidates in a row [`WholeWordMatcher`] rejects one by one
+/// before it searches with the boundaries in the regex. Each check of a
+/// pattern such as `.*($TAGS)` may read the whole line, so there has to be
+/// a limit.
+const MAX_REJECTED: usize = 16;
+
+/// A pattern with whole-word tags. It searches without the word boundaries
+/// and checks each match it finds against the pattern that has them.
+///
+/// Its matches are exactly those of the pattern with boundaries. Leaving out
+/// an assertion only adds matches, so every start of a real match is a
+/// candidate's start, and the check at that start finds the real end.
+#[derive(Clone, Debug)]
+pub struct WholeWordMatcher {
+    /// The pattern without the boundaries.
+    candidates: RegexMatcher,
+    /// The pattern with them, tried at a candidate's start.
+    at: PatternAt,
+    /// The same as a search, for a line full of rejected candidates.
+    exact: RegexMatcher,
+    /// A multi-line pattern may match a line terminator.
+    multi_line: bool,
+}
+
+impl WholeWordMatcher {
+    /// The end of the real match that starts at `start`, if there is one.
+    fn end_at(&self, haystack: &[u8], start: usize) -> Option<usize> {
+        let end = self.at.end(haystack, start..haystack.len())?;
+        if self.multi_line {
+            return Some(end);
+        }
+        // In line mode grep-regex takes `\r` and `\n` out of the pattern.
+        // A match that ran over one is tried again on what comes before it.
+        match memchr::memchr2(b'\r', b'\n', &haystack[start..end]) {
+            Some(i) => self.at.end(haystack, start..start + i),
+            None => Some(end),
+        }
+    }
+}
+
+impl Matcher for WholeWordMatcher {
+    type Captures = NoCaptures;
+    type Error = NoError;
+
+    fn find_at(&self, haystack: &[u8], at: usize) -> Result<Option<Match>, NoError> {
+        let mut from = at;
+        for _ in 0..MAX_REJECTED {
+            let Some(candidate) = self.candidates.find_at(haystack, from)? else {
+                return Ok(None);
+            };
+            let start = candidate.start();
+            if let Some(end) = self.end_at(haystack, start) {
+                return Ok(Some(Match::new(start, end)));
+            }
+            // Only this start is ruled out: a match may begin inside the candidate.
+            from = start + 1;
+            if from > haystack.len() {
+                return Ok(None);
+            }
+        }
+        self.exact.find_at(haystack, from)
+    }
+
+    fn new_captures(&self) -> Result<NoCaptures, NoError> {
+        Ok(NoCaptures::new())
+    }
+
+    fn line_terminator(&self) -> Option<grep_matcher::LineTerminator> {
+        self.exact.line_terminator()
+    }
+
+    fn find_candidate_line(
+        &self,
+        haystack: &[u8],
+    ) -> Result<Option<grep_matcher::LineMatchKind>, NoError> {
+        use grep_matcher::LineMatchKind::{Candidate, Confirmed};
+        // Without the boundaries nothing is confirmed; the searcher then
+        // looks at the line with `find_at`.
+        Ok(self
+            .candidates
+            .find_candidate_line(haystack)?
+            .map(|(Candidate(i) | Confirmed(i))| Candidate(i)))
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum PatternMatcher {
     Grep(RegexMatcher),
+    /// Boxed: it holds three regexes.
+    WholeWord(Box<WholeWordMatcher>),
     Fancy(FancyMatcher),
 }
 
@@ -195,6 +322,7 @@ impl Matcher for PatternMatcher {
     fn find_at(&self, haystack: &[u8], at: usize) -> Result<Option<Match>, NoError> {
         match self {
             PatternMatcher::Grep(m) => Ok(m.find_at(haystack, at).unwrap_or(None)),
+            PatternMatcher::WholeWord(m) => m.find_at(haystack, at),
             PatternMatcher::Fancy(m) => m.find_at(haystack, at),
         }
     }
@@ -206,6 +334,7 @@ impl Matcher for PatternMatcher {
     fn line_terminator(&self) -> Option<grep_matcher::LineTerminator> {
         match self {
             PatternMatcher::Grep(m) => m.line_terminator(),
+            PatternMatcher::WholeWord(m) => m.line_terminator(),
             PatternMatcher::Fancy(m) => m.line_terminator(),
         }
     }
@@ -216,6 +345,7 @@ impl Matcher for PatternMatcher {
     ) -> Result<Option<grep_matcher::LineMatchKind>, NoError> {
         match self {
             PatternMatcher::Grep(m) => Ok(m.find_candidate_line(haystack).unwrap_or(None)),
+            PatternMatcher::WholeWord(m) => m.find_candidate_line(haystack),
             PatternMatcher::Fancy(m) => Ok(m
                 .find_at(haystack, 0)?
                 .map(|m| grep_matcher::LineMatchKind::Confirmed(m.start()))),
@@ -271,11 +401,8 @@ pub struct CommentDetector {
     /// The bare tag alternation, no boundaries, with the case flag, in the
     /// main matcher's mode: line mode, unless a tag has a line break in it.
     pub candidates: RegexMatcher,
-    /// The whole-word alternation anchored at the start of its haystack.
-    at_start: regex::bytes::Regex,
-    /// The same behind one character, or one byte that is not a character:
-    /// the boundary in front of a tag needs to see what precedes it.
-    after_one: regex::bytes::Regex,
+    /// The whole-word alternation.
+    at: PatternAt,
 }
 
 impl CommentDetector {
@@ -286,21 +413,12 @@ impl CommentDetector {
         tags: &[String],
         multi_line: bool,
     ) -> Result<CommentDetector, CoreError> {
-        let invalid = |e: &dyn std::fmt::Display| CoreError::InvalidRegex(format!("tags: {e}"));
         let candidates = grep_builder(cfg, multi_line)
             .build(&tag_alternation(tags, |_| false))
-            .map_err(|e| invalid(&e))?;
-        let ci = if cfg.regex_case_sensitive { "" } else { "(?i)" };
+            .map_err(|e| CoreError::InvalidRegex(format!("tags: {e}")))?;
         let whole = tag_alternation(tags, |t| cfg.whole_word_for(t));
-        let at_start =
-            regex::bytes::Regex::new(&format!(r"{ci}\A(?:{whole})")).map_err(|e| invalid(&e))?;
-        let after_one = regex::bytes::Regex::new(&format!(r"{ci}\A(?:(?s:.)|(?s-u:.))(?:{whole})"))
-            .map_err(|e| invalid(&e))?;
-        Ok(CommentDetector {
-            candidates,
-            at_start,
-            after_one,
-        })
+        let at = PatternAt::new(cfg, &whole)?;
+        Ok(CommentDetector { candidates, at })
     }
 
     /// The end of the tag that starts exactly at `at`, honouring whole-word on both sides.
@@ -308,22 +426,8 @@ impl CommentDetector {
         if at >= line.len() {
             return None;
         }
-        let end = if at == 0 {
-            self.at_start.find(line)?.end()
-        } else {
-            // Start one character back, so that `\b` in front of the tag sees
-            // it, as the main regex does on the whole line. A slice that began
-            // at the tag would always have a boundary there.
-            let back = (1..=at.min(4))
-                .find(|&n| {
-                    std::str::from_utf8(&line[at - n..at]).is_ok_and(|c| c.chars().count() == 1)
-                })
-                .unwrap_or(1);
-            let m = self.after_one.find(&line[at - back..])?;
-            at - back + m.end()
-        };
         // An empty tag list matches the empty string, which is no tag.
-        (end > at).then_some(end)
+        self.at.end(line, at..line.len()).filter(|&end| end > at)
     }
 }
 
@@ -365,6 +469,31 @@ pub fn flag_prefix(cfg: &CoreConfig) -> String {
     f
 }
 
+/// The matcher that checks word boundaries per match, or `None` when `exact`,
+/// the matcher for `source`, has none from a whole-word tag. fancy-regex
+/// patterns do not get one: under a negative look-around, leaving out the
+/// boundaries could lose matches.
+fn whole_word_matcher(
+    cfg: &CoreConfig,
+    tags: &[String],
+    source: &str,
+    exact: &RegexMatcher,
+    multi_line: bool,
+) -> Option<WholeWordMatcher> {
+    let bare = expand_tags(&cfg.regex, tags, |_| false);
+    if bare == source {
+        return None;
+    }
+    // Neither fails for a source that `exact` compiled from; if one did,
+    // `exact` alone would give the same matches.
+    Some(WholeWordMatcher {
+        candidates: grep_builder(cfg, multi_line).build(&bare).ok()?,
+        at: PatternAt::new(cfg, source).ok()?,
+        exact: exact.clone(),
+        multi_line,
+    })
+}
+
 pub fn build(cfg: &CoreConfig) -> Result<ScanPattern, CoreError> {
     let tags = cfg.effective_tags();
     let whole_word = |t: &str| cfg.whole_word_for(t);
@@ -386,8 +515,12 @@ pub fn build(cfg: &CoreConfig) -> Result<ScanPattern, CoreError> {
             }
             other => other,
         };
-        let m = built.map_err(|e| CoreError::InvalidRegex(format!("regex: {e}")))?;
-        (PatternMatcher::Grep(m), Engine::Grep)
+        let exact = built.map_err(|e| CoreError::InvalidRegex(format!("regex: {e}")))?;
+        let matcher = match whole_word_matcher(cfg, &tags, &source, &exact, multi_line) {
+            Some(m) => PatternMatcher::WholeWord(Box::new(m)),
+            None => PatternMatcher::Grep(exact),
+        };
+        (matcher, Engine::Grep)
     };
 
     let ci = if cfg.regex_case_sensitive { "" } else { "(?i)" };
@@ -528,6 +661,145 @@ mod tests {
             .engine,
             Engine::Fancy
         );
+    }
+
+    #[test]
+    fn whole_word_boundaries_are_unicode() {
+        // A letter outside ASCII is a word character: the tag next to it is
+        // part of a longer word, on either side.
+        for regex in [r"($TAGS)", crate::config::DEFAULT_REGEX] {
+            let cfg = CoreConfig {
+                regex: regex.into(),
+                whole_word: true,
+                ..Default::default()
+            };
+            let p = build(&cfg).unwrap();
+            for text in ["// TODOé x", "// TODOß", "// BUGи", "// HACK٣"] {
+                assert!(find_all(&p, text).is_empty(), "{regex}: {text}");
+            }
+            // Punctuation outside ASCII is not.
+            assert_eq!(find_all(&p, "// TODO→ x").len(), 1, "{regex}");
+            assert_eq!(find_all(&p, "// TODO… x").len(), 1, "{regex}");
+        }
+        let bare = CoreConfig {
+            regex: r"($TAGS)".into(),
+            whole_word: true,
+            ..Default::default()
+        };
+        let p = build(&bare).unwrap();
+        assert!(find_all(&p, "éTODO иBUG").is_empty());
+        assert_eq!(find_all(&p, "→TODO"), vec!["TODO"]);
+    }
+
+    #[test]
+    fn a_rejected_candidate_does_not_hide_a_later_match() {
+        let mut cfg = CoreConfig {
+            whole_word: true,
+            ..Default::default()
+        };
+        let p = build(&cfg).unwrap();
+        assert_eq!(find_all(&p, "// TODOS // TODO x"), vec!["// TODO"]);
+        assert_eq!(find_all(&p, "// TODOé # BUGGY // BUG x"), vec!["// BUG"]);
+        assert_eq!(find_all(&p, "////TODOS//TODO"), vec!["//TODO"]);
+        // More rejected candidates on one line than are checked one by one.
+        let many = format!("{}// TODO x", "// TODOé ".repeat(200));
+        assert_eq!(find_all(&p, &many), vec!["// TODO"]);
+
+        // Overlapping tags: the longer one fails its boundary, the shorter
+        // one does not match there either, and the real one follows.
+        cfg.tags = vec!["TODO".into(), "TODOS".into(), "DO".into()];
+        cfg.regex = r"($TAGS)".into();
+        let p = build(&cfg).unwrap();
+        assert_eq!(
+            find_all(&p, "TODOSé TODOS TODOé DO TODO"),
+            vec!["TODOS", "DO", "TODO"]
+        );
+        // One start, two candidate ends: the tag that fits is the match.
+        cfg.whole_word_by_tag.insert("DO".into(), false);
+        let p = build(&cfg).unwrap();
+        assert_eq!(find_all(&p, "TODOSé TODO"), vec!["DO", "TODO"]);
+    }
+
+    #[test]
+    fn per_tag_overrides_hold_on_every_line_of_a_scan() {
+        let mut cfg = CoreConfig {
+            whole_word: true,
+            ..Default::default()
+        };
+        cfg.whole_word_by_tag.insert("TODO".into(), false);
+        let on_with_exception = build(&cfg).unwrap();
+        cfg.whole_word = false;
+        cfg.whole_word_by_tag = [("BUG".to_string(), true)].into();
+        let off_with_exception = build(&cfg).unwrap();
+        let text = "// TODOé // BUGé // HACKé // BUG";
+        assert_eq!(
+            find_all(&on_with_exception, text),
+            vec!["// TODO", "// BUG"]
+        );
+        assert_eq!(
+            find_all(&off_with_exception, text),
+            vec!["// TODO", "// HACK", "// BUG"]
+        );
+    }
+
+    fn ranges(m: &PatternMatcher, text: &[u8]) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        m.find_iter(text, |m| {
+            out.push((m.start(), m.end()));
+            true
+        })
+        .unwrap();
+        out
+    }
+
+    #[test]
+    fn whole_word_matches_are_those_of_the_pattern_with_boundaries() {
+        let sources = [
+            crate::config::DEFAULT_REGEX,
+            r"($TAGS)",
+            r"($TAGS)?",
+            r"\s*($TAGS)\s*",
+            r".*($TAGS)",
+            r".*?($TAGS).*",
+            r"^\W*($TAGS)$",
+            r"($TAGS)[^x]*",
+            r"\A($TAGS)",
+            r"(//)\s*($TAGS).*(\n\s*//\s{2,}.*)*",
+        ];
+        let texts: Vec<Vec<u8>> = vec![
+            b"".to_vec(),
+            "// TODO a\n// TODOS b\r\n# BUGGY BUG\r\n\nHACK".into(),
+            "DEBUG BUGGY BUG TODOé éTODO TODO_x [ ]x TODO".into(),
+            "TODO\rTODOS \r BUG \r\n TODO\r".into(),
+            "// TODO a\n//   b\n// TODOS\n//   c\n//TODO".into(),
+            b"\xe9TODO \xe9 // TODO\xe9 // BUG\xc3 \xffBUG\n\xffTODOS".to_vec(),
+            "DEBUG é ".repeat(100).into(),
+            format!("{}BUG", "BUGGY é ".repeat(100)).into(),
+        ];
+        for source in sources {
+            for multi in [false, true] {
+                let cfg = CoreConfig {
+                    regex: source.into(),
+                    whole_word: true,
+                    enable_multi_line: multi,
+                    tags: vec!["BUG".into(), "TODO".into(), "TODOS".into(), "[ ]".into()],
+                    ..Default::default()
+                };
+                let p = build(&cfg).unwrap();
+                assert!(matches!(p.matcher, PatternMatcher::WholeWord(_)));
+                let exact = grep_builder(&cfg, p.multi_line).build(&p.source).unwrap();
+                for text in &texts {
+                    let got = ranges(&p.matcher, text);
+                    let want = ranges(&PatternMatcher::Grep(exact.clone()), text);
+                    assert_eq!(
+                        got,
+                        want,
+                        "{source:?} (multi {multi}) on {:?}",
+                        String::from_utf8_lossy(text)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -84,3 +84,45 @@ fn decorations_for_a_50k_line_buffer_under_20ms() {
     println!("scan + decorations, 50,000 lines: {m:.2} ms");
     assert!(m < 20.0, "{m:.2} ms");
 }
+
+/// Unicode `\b` is slow on non-ASCII text, so the main matcher must not
+/// carry it: one long line with a few such bytes, as in a minified bundle's
+/// source map, costs about the same with whole-word matching as without.
+#[test]
+#[ignore]
+fn whole_word_on_a_long_non_ascii_line_within_twice_the_regex_time() {
+    use clippings_core::config::CoreConfig;
+    let mut line = String::from("\"");
+    for i in 0..40_000 {
+        line.push_str("var a = b(c); // d\\n");
+        match i {
+            20_000 => line.push_str("// TODOS "),
+            _ if i % 1_000 == 0 => line.push_str("é → DEBUG"),
+            _ => {}
+        }
+    }
+    line.push_str("\" // TODO end\n");
+    let time = |whole_word: bool| {
+        let cfg = CoreConfig {
+            whole_word,
+            ..Default::default()
+        };
+        let p = pattern::build(&cfg).unwrap();
+        let mut found = 0;
+        let mut times = Vec::new();
+        for _ in 0..15 {
+            let start = Instant::now();
+            found = scan_text(&p, line.as_bytes(), "a.map", None).len();
+            times.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        (median(times), found)
+    };
+    let (regex, regex_found) = time(false);
+    let (whole, whole_found) = time(true);
+    println!(
+        "one {} KB line: {regex:.2} ms, whole-word {whole:.2} ms",
+        line.len() / 1024
+    );
+    assert_eq!((regex_found, whole_found), (2, 1));
+    assert!(whole < regex * 2.0, "{whole:.2} ms against {regex:.2} ms");
+}
