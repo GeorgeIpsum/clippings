@@ -176,7 +176,7 @@ export interface ViewState {
 }
 
 /**
- * The full resolved configuration (spec 6.3). The five groups mirror the
+ * The full resolved configuration (spec 6.3). The groups mirror the
  * `clippings.*` settings; the client also sends the client-only keys in them
  * (`tree.buttons`, `filtering.scopes`, `general.statusBarClickBehaviour`),
  * which the server ignores.

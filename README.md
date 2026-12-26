@@ -42,6 +42,8 @@ The most used settings:
 | `clippings.server.path` | empty | a server binary to use instead of the bundled one |
 | `clippings.server.logLevel` | `info` | the server's log level in the Clippings output channel |
 
+Every setting is described in the Settings editor under **Extensions > Clippings**.
+
 ### Comment-aware detection
 
 With `clippings.regex.commentAware` on, a tag counts only when it is the first token of a comment for the file's language, or of a Markdown list item, so `TODO = 1` in code is no longer a todo. It applies only while `clippings.regex.regex` is the default; with a custom regex the setting has no effect. Files whose language Clippings does not know are still matched by the regex. Comment-aware detection also matches tags as whole words, unless `clippings.regex.wholeWordByTag` says otherwise for a tag.
@@ -58,8 +60,6 @@ With `clippings.regex.commentAware` on, a tag counts only when it is the first t
 ```
 
 A `languageIds` entry applies to files on disk through the file associations of the extensions installed where Clippings runs, and through `files.associations`. In a remote window (SSH, WSL, containers) a language extension installed only on the local side is not seen, so name the files with `extensions`, `filenames` or `filenameGlobs` there.
-
-Every setting is described in the Settings editor under **Extensions > Clippings**.
 
 ## Platforms
 
