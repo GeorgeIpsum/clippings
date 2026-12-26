@@ -198,6 +198,34 @@ describe('scan progress surfaces', () => {
     }
   });
 
+  it('opens the notification on its own when progress stops before 500 ms', async () => {
+    const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    try {
+      await setSetting('general.showScanningProgress', 'notification');
+      // The walk is stuck on one file: no more progress comes to open the toast.
+      const start = performance.now();
+      api.test.injectScanProgress({ ...p, elapsedMs: 400 });
+      assert.equal(shown().notification, false);
+      while (!shown().notification && performance.now() - start < 5000) await sleep(10);
+      assert.equal(shown().notification, true);
+      // Timers may fire a fraction of a millisecond early.
+      assert.ok(performance.now() - start >= 95, 'not before the scan has run for 500 ms');
+      api.test.injectScanProgress(undefined);
+      // A scan that ends before the delay never opens one.
+      api.test.injectScanProgress({ ...p, generation: 2, elapsedMs: 400 });
+      api.test.injectScanProgress(undefined);
+      await sleep(300);
+      assert.equal(shown().notification, false, 'the timer does not outlive its scan');
+      // Nor does a mode without the notification.
+      api.test.injectScanProgress({ ...p, generation: 3, elapsedMs: 400 });
+      await setSetting('general.showScanningProgress', 'none');
+      await sleep(300);
+      assert.equal(shown().notification, false, 'the timer does not outlive the mode');
+    } finally {
+      await reset();
+    }
+  });
+
   it('shows progress in the view message', async () => {
     try {
       await setSetting('general.showScanningProgress', 'tree');

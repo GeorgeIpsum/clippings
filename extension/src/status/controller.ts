@@ -113,7 +113,7 @@ export class StatusController implements vscode.Disposable {
     const progress = status.scanning ? latest : undefined;
     this.renderViewMessage(status, surfaces.tree ? progress : undefined);
 
-    if (progress && surfaces.notification) this.notification.report(progressMessage(progress), progress.elapsedMs);
+    if (progress && surfaces.notification) this.notification.report(progress);
     else this.notification.close();
   }
 

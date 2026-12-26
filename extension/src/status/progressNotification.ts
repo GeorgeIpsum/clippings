@@ -2,7 +2,8 @@
 // from 500 ms into the scan until it ends or the user cancels it.
 
 import * as vscode from 'vscode';
-import { NOTIFICATION_DELAY_MS } from './progress';
+import type { ScanProgressParams } from '../protocol';
+import { NOTIFICATION_DELAY_MS, progressMessage } from './progress';
 
 /** One open toast. VS Code may run its callback after the toast was asked for, or even after it closed. */
 interface Toast {
@@ -11,8 +12,16 @@ interface Toast {
   resolve: () => void;
 }
 
+/** The progress of a scan too young for a toast, and the timer that opens one for it. */
+interface Pending {
+  generation: number;
+  message: string;
+  timer: NodeJS.Timeout;
+}
+
 export class ProgressNotification {
   private toast: Toast | undefined;
+  private pending: Pending | undefined;
   private cancelled = false;
 
   constructor(private readonly onCancel: () => void) {}
@@ -30,13 +39,24 @@ export class ProgressNotification {
    * Opens the toast once the scan has run for `NOTIFICATION_DELAY_MS`, then
    * keeps it and updates its message. Does nothing while dismissed.
    */
-  report(message: string, elapsedMs: number): void {
+  report(progress: ScanProgressParams): void {
     if (this.cancelled) return;
+    const { generation, elapsedMs } = progress;
+    const message = progressMessage(progress);
     if (this.toast) {
       this.toast.message = message;
       this.toast.reporter?.report({ message });
     } else if (elapsedMs >= NOTIFICATION_DELAY_MS) {
       this.show(message);
+    } else if (this.pending?.generation === generation) {
+      this.pending.message = message;
+    } else {
+      // The server is silent while the walk is stuck on one file, so no later message may come.
+      this.clearPending();
+      const timer = setTimeout(() => {
+        if (this.pending) this.show(this.pending.message);
+      }, NOTIFICATION_DELAY_MS - elapsedMs);
+      this.pending = { generation, message, timer };
     }
   }
 
@@ -53,12 +73,19 @@ export class ProgressNotification {
     this.finish();
   }
 
+  private clearPending(): void {
+    clearTimeout(this.pending?.timer);
+    this.pending = undefined;
+  }
+
   private finish(): void {
+    this.clearPending();
     this.toast?.resolve();
     this.toast = undefined;
   }
 
   private show(message: string): void {
+    this.clearPending();
     let resolve = () => {};
     const done = new Promise<void>((r) => (resolve = r));
     const toast: Toast = { message, resolve };
