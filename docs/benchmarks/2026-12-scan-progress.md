@@ -5,7 +5,9 @@ Checks that counting files and sending progress does not slow a full scan
 Manual, not a CI step.
 
 **Result: pass.** Every new figure is within the tolerance of spec section 6
-against a build of the base commit, and the CLI stays within 1.25x ripgrep.
+against a build of the base commit, and the CLI stays within 1.25x ripgrep. The
+server was measured on tilliX default instead of tilliX full, see
+[Server first tree](#server-first-tree).
 The machine was busy, so read [Noise](#noise) before quoting a single number.
 
 ## Machine
@@ -120,6 +122,14 @@ Medians per round, in ms.
 | tilliX    | `none`        | 341.0         | 391.9         | 391.9  | 344.2  | +4.0%  | pass |
 | tilliX    | `all`         | 341.0         | 391.9         | 391.9  | 381.2  | +15.1% | pass |
 
+The tilliX rows are the default set, not the tilliX full set that spec section 6
+names, because the server has no setting that turns ignore files off. Without
+the fixed 300 ms wait that scan takes roughly 25 to 90 ms, so it normally ends
+before the first 100 ms progress tick and sends no progress messages. Only the
+synthetic set measures the sampling and message cost of `all`. A separate count
+with `all` gave no `clippings/scanProgress` messages in any of 40 tilliX scans,
+and 82 to 88 in each of three synthetic scans.
+
 ## Noise
 
 The two tilliX server figures pass only on the baseline's own spread. Single
@@ -137,6 +147,9 @@ The same check for the CLI on tilliX full, 20 runs of each build taking turns,
 gives a median of 2.18 s wall and 8.57 s CPU for the baseline, and 2.16 s wall
 and 8.38 s CPU for the new build.
 
+The server series shows that the new build starts no slower on a short scan. It
+says nothing about the cost of sampling, which such a scan never reaches.
+
 These series were added after the gate runs and are not part of the gate. No
 measurement here shows a slowdown, but with this much load a difference of a
 few percent on the synthetic set would not be visible.
@@ -153,5 +166,7 @@ because the script edits files there for a moment.
 
 Pass: the CLI scan time, and the server's first-tree time with progress `none`
 and with `all`, are within the stated tolerance of the baseline on every set
-measured, and the 1.25x ripgrep target holds. The counters stay shared; the
-thread-local batching fallback was not needed.
+measured, and the 1.25x ripgrep target holds. For the timer, the sampling and
+the messages, the evidence is the synthetic `all` row alone. The server was not
+measured on tilliX full, which spec section 6 asks for. The counters stay
+shared; the thread-local batching fallback was not needed.
