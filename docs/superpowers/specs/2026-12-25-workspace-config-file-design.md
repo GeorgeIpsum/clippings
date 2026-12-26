@@ -2,7 +2,7 @@
 
 Date: 2026-12-25. Extends `2026-09-23-clippings-design.md` (called "the design" below). The design's non-goal "no new features beyond todo-tree" is lifted for this work.
 
-Part of the 2026-12-25 epic. In its order (`docs/superpowers/plans/2026-12-25-epic-roadmap.md`) this feature lands last, so the file can carry every setting the other six features add (section 2.4).
+Part of the 2026-12-25 epic. In its order (`docs/superpowers/plans/2026-12-25-epic-roadmap.md`) this feature lands last, so the file can carry the settings the other seven features add, all but one (section 2.4).
 
 ## 1. Goal
 
@@ -39,7 +39,7 @@ JSON with comments and trailing commas, whatever the extension. The top level is
 - A key replaces that setting's whole value. Object settings such as `highlights.customHighlight` and `general.tagGroups` are not merged with the value from settings.
 - If a setting appears both with and without the prefix, the prefixed one wins and a warning is logged.
 - `$schema` is accepted and ignored.
-- Keys the file may not set: `server.path`, `server.logLevel`, `trace.server` and `configFile`. They are ignored with a warning. `server.path` picks a binary to run and must keep its approval prompt (design 7.4); the other three are per-machine debugging and bootstrap settings.
+- Keys the file may not set: `server.path`, `server.logLevel`, `server.threads`, `trace.server` and `configFile`. They are ignored with a warning. `server.path` picks a binary to run and must keep its approval prompt (design 7.4); `server.threads` caps the CPU a scan uses and depends on the machine, not the project; the other three are per-machine debugging and bootstrap settings.
 - Any other key that is not a declared `clippings.*` setting is ignored with a warning that names it.
 - A file larger than 1 MiB is rejected as invalid.
 
@@ -54,11 +54,11 @@ Editor, lowest to highest:
 
 `files.exclude`, `search.exclude` and `explorer.compactFolders` still come from VS Code only.
 
-CLI, lowest to highest: defaults, the config file, the `--hidden` and `--no-ignore` flags, and the detection spec's `--comment-aware` and `--whole-word` flags, which can turn those two behaviours on over the file but not off.
+CLI, lowest to highest: defaults, the config file, the `--hidden` and `--no-ignore` flags, and the detection spec's `--comment-aware` and `--whole-word` flags, which can turn those two behaviours on over the file but not off. The server-threads spec's `--threads` is the only way to set the thread cap in the CLI: the file may not hold `server.threads` (2.2), so the flag has nothing to override.
 
 ### 2.4 Settings added by the rest of the epic
 
-The file may set every `clippings.*` setting the manifest declares, apart from the four of 2.2. With the whole epic landed that includes, beyond today's settings:
+The file may set every `clippings.*` setting the manifest declares, apart from the five of 2.2. With the whole epic landed that includes, beyond today's settings:
 
 | Feature | Keys | Read by |
 |---|---|---|
@@ -68,6 +68,7 @@ The file may set every `clippings.*` setting the manifest declares, apart from t
 | Scan progress | `general.showScanningProgress` | editor only |
 | Compound files | `languages.embeddedDocuments` | editor and CLI |
 | Todo actions | `actions.insertFormat`, `actions.issueTitleFormat`, `actions.issueContextLines`, `actions.issueDestination`, `actions.issueTemplates` | editor only |
+| Server threads | `server.threads` | refused in the file, with a warning (2.2) |
 
 Two points follow from the rule that a key replaces the whole value (2.2): a file that sets `highlights.customHighlight` must repeat any `problemSeverity` it wants to keep, and a file that sets `languages.customPatterns` replaces the user's whole list.
 
@@ -137,7 +138,7 @@ A file named by `clippings.configFile` under another name gets the schema only i
 - Without `--config`: each root is searched in argument order for the four names, then the current directory. The first hit is used. No hit means defaults, as today.
 - New flag `--no-config`: skip auto-detection. It conflicts with `--config`.
 - The file in use is logged to stderr at info level: `config file: <path>`, or `config file: none`.
-- `--hidden` and `--no-ignore` still apply on top, as do `--comment-aware` and `--whole-word`.
+- `--hidden` and `--no-ignore` still apply on top, as do `--comment-aware`, `--whole-word` and `--threads`.
 
 The CLI reads the scanner's keys: `general.tags`, `regex.*` (including the detection spec's `commentAware`, `wholeWord` and `wholeWordByTag`), `languages.customPatterns`, `languages.embeddedDocuments`, and `filtering.includeGlobs`, `excludeGlobs`, `includeHiddenFiles`, `ignoreGitSubmodules`, `useBuiltInExcludes` and `builtInExcludes`. View, highlight and status keys are accepted and unused. `general.rootFolder`, `filtering.includedWorkspaces`, `filtering.excludedWorkspaces` and `tree.scanMode` do not apply, because the CLI scans the roots it is given.
 
@@ -234,7 +235,7 @@ Documentation: the README gains a section on the file and the CLI flags. `README
 5. **One file per window; the first workspace folder that has one wins.** Rejected: merging files from every folder, or per-folder configuration. The server has one configuration, and merging hides which file set what.
 6. **A non-empty `configFile` that does not exist loads nothing.** Rejected: falling back to auto-detection. An explicit path that silently resolves to another file is harder to debug than a warning.
 7. **No setting to switch auto-detection off in the editor.** Rejected: a `clippings.useConfigFile` boolean. No existing workspace has these files, so nothing changes for current users, and the file is opt-in by creating it. The CLI does get `--no-config`.
-8. **`server.path`, `server.logLevel`, `trace.server` and `configFile` cannot be set from the file.** Rejected: allowing every `clippings.*` key. A checked-in file must not choose the binary to run or bypass the approval prompt.
+8. **`server.path`, `server.logLevel`, `server.threads`, `trace.server` and `configFile` cannot be set from the file.** Rejected: allowing every `clippings.*` key. A checked-in file must not choose the binary to run or bypass the approval prompt, nor decide how many cores a teammate's machine gives to a scan.
 9. **Loaded in untrusted workspaces; `configFile` becomes a restricted setting.** Rejected: ignoring the file until trust is granted. Workspace settings already carry the same keys in Restricted Mode.
 10. **Editor keeps the last good configuration on an invalid file; the CLI fails.** Rejected: falling back to settings only in the editor (a full rescan on every half-typed save), and warning-and-continue in the CLI (CI would pass on the wrong configuration).
 11. **Unknown keys warn and never fail.** Rejected: strict failure in the CLI. Older binaries should accept files written for newer versions.

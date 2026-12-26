@@ -37,8 +37,8 @@ export class ExportDocuments implements vscode.TextDocumentContentProvider, vsco
   }
 }
 
-export function registerExport(server: ServerConnection): vscode.Disposable[] {
-  const documents = new ExportDocuments();
+/** Also registers the provider for `documents`, which every export command shares. */
+export function registerExport(server: ServerConnection, documents: ExportDocuments): vscode.Disposable[] {
   return [
     documents,
     vscode.workspace.registerTextDocumentContentProvider(EXPORT_SCHEME, documents),

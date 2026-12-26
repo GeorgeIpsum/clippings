@@ -7,17 +7,19 @@ import { registerFilterCommands } from './commands/filters';
 import { registerGoToCommands } from './commands/goTo';
 import { registerNavigationCommands } from './commands/navigation';
 import { registerScanCommands } from './commands/scan';
+import { registerScanDiagnostics } from './commands/scanDiagnostics';
 import { needsRestart, registerServerCommands } from './commands/server';
 import { registerSettingCommands } from './commands/settings';
 import { registerStatusBarCommand } from './commands/statusBar';
 import { registerViewCommands } from './commands/view';
+import { scanProgressMode } from './config/clientSettings';
 import { affectsServer, readConfiguration } from './config/read';
 import { ConfigurationSync, replacesTree, usesLanguageIds } from './config/sync';
 import { SettingWriter } from './config/writes';
 import { ContextKeys } from './context/apply';
 import { contextValues } from './context/keys';
 import { DecorationManager } from './decorations/manager';
-import { registerExport } from './export/documents';
+import { ExportDocuments, registerExport } from './export/documents';
 import { IconFiles } from './icons/files';
 import { IconResolver } from './icons/resolver';
 import { invalidIcons } from './icons/svg';
@@ -84,7 +86,10 @@ export function activate(context: vscode.ExtensionContext): ClippingsApi {
   });
   const flash = new LineFlash();
   const writer = new SettingWriter(prompts);
-  const statusController = new StatusController(treeView, prompts);
+  const statusController = new StatusController(treeView, prompts, scanProgressMode(sync.current));
+  sync.onPush(() => statusController.setMode(scanProgressMode(sync.current)));
+  const exportDocuments = new ExportDocuments();
+  const manifest = context.extension.packageJSON as { version: string };
   const iconWarnings = new OnceNotice();
   const checkIcons = () => {
     const bad = invalidIcons(sync.current);
@@ -108,12 +113,24 @@ export function activate(context: vscode.ExtensionContext): ClippingsApi {
     ...registerFilterCommands({ store, sync, cache, prompts, writer }),
     ...registerSettingCommands(writer, prompts),
     ...registerGoToCommands(server),
-    ...registerExport(server),
+    ...registerExport(server, exportDocuments),
+    ...registerScanDiagnostics({
+      server,
+      documents: exportDocuments,
+      settings: () => sync.current,
+      version: manifest.version,
+    }),
     statusController,
     registerStatusBarCommand({ sync, writer, prompts, view: treeView }),
     ...registerScanCommands(server),
     // A new server has not reported yet: `lastStatus` is its predecessor's.
-    server.onRunning(() => (statusFromRunningServer = false)),
+    server.onRunning(() => {
+      statusFromRunningServer = false;
+      statusController.clearProgress();
+    }),
+    // A server that dies mid-scan sends no final status.
+    server.onStopped(() => statusController.clearProgress()),
+    server.onScanProgress((p) => statusController.progress(p)),
     server.onStatus((s) => {
       lastStatus = s;
       statusFromRunningServer = true;
@@ -164,7 +181,6 @@ export function activate(context: vscode.ExtensionContext): ClippingsApi {
   void server.start();
   void importer.offer();
 
-  const manifest = context.extension.packageJSON as { version: string };
   return {
     version: manifest.version,
     test: {
@@ -173,6 +189,15 @@ export function activate(context: vscode.ExtensionContext): ClippingsApi {
       viewState: () => store.snapshot(),
       contextKeys: () => contextKeys.values,
       statusBar: () => statusController.shown,
+      scanProgress: () => statusController.shownProgress,
+      cancelScanNotification: () => statusController.cancelNotification(),
+      injectScanProgress: (p) => {
+        if (!lastStatus) throw new Error('no status to inject scan progress into');
+        if (!p) return statusController.update(lastStatus);
+        statusController.update({ ...lastStatus, scanning: true, interrupted: false });
+        statusController.progress(p);
+      },
+      deliverScanProgress: (p) => statusController.progress(p),
       decorations: {
         onApplied: decorations.onApplied,
         entry: (uri) => decorations.entry(uri),
@@ -195,6 +220,7 @@ export function activate(context: vscode.ExtensionContext): ClippingsApi {
         onStatus: server.onStatus,
         onRunning: server.onRunning,
         onGaveUp: server.onGaveUp,
+        stop: () => server.stop(),
         setStartTimeout: (ms) => (server.startTimeoutMs = ms),
         status: () => lastStatus,
         get reported() {
@@ -204,6 +230,7 @@ export function activate(context: vscode.ExtensionContext): ClippingsApi {
       tree: {
         view: treeView,
         onDidChange: provider.onDidChangeTreeData,
+        refresh: () => provider.refreshAll(),
         items: async (parent) => {
           const ids = await provider.getChildren(parent);
           return ids.map((id) => testItem(id, provider.getTreeItem(id)));

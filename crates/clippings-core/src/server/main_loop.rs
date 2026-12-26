@@ -78,7 +78,7 @@ pub fn run(connection: Connection, fs: Arc<dyn Fs>, env: Env) -> Result<(), Stri
                             break;
                         }
                         let id = req.id.clone();
-                        let resp = catch_unwind(AssertUnwindSafe(|| server.handle_request(req)))
+                        let resp = catch_unwind(AssertUnwindSafe(|| server.handle_request(req, Instant::now())))
                             .unwrap_or_else(|_| Response::new_err(id, ErrorCode::InternalError as i32, "request panicked".into()));
                         let _ = connection.sender.send(resp.into());
                     }

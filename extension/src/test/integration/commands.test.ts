@@ -30,8 +30,8 @@ describe('every command', function () {
     await treeBecomes(api, DEFAULT_TREE);
   });
 
-  it('registers the 39 declared and 3 registration-only commands', async () => {
-    assert.equal(declared.length, 39);
+  it('registers the 40 declared and 3 registration-only commands', async () => {
+    assert.equal(declared.length, 40);
     const registered = new Set(await vscode.commands.getCommands(true));
     for (const id of [...declared, ...REGISTRATION_ONLY]) assert.ok(registered.has(id), id);
   });
@@ -87,6 +87,7 @@ describe('every command', function () {
     await run('clippings.openUrl');
     await run('clippings.onStatusBarClicked');
     await run('clippings.importTodoTreeSettings');
+    await run('clippings.exportScanDiagnostics');
     await run('clippings.resetCache');
     await run('clippings.showLog');
     await run('clippings.restartServer');

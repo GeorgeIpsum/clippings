@@ -1,7 +1,7 @@
 // Wire types (spec section 6): a mirror of crates/clippings-core/src/protocol.rs
 // and the Rust types it uses (settings.rs, position.rs, styles.rs,
-// status.rs, view/render.rs, navigate.rs). Field names follow the serde
-// attributes on the Rust side. Keep the two files in step.
+// status.rs, view/render.rs, navigate.rs, scan_diagnostics.rs). Field names
+// follow the serde attributes on the Rust side. Keep the two files in step.
 
 export const PROTOCOL_VERSION = 2;
 
@@ -18,6 +18,8 @@ export const Method = {
   styles: 'clippings/styles',
   decorations: 'clippings/decorations',
   status: 'clippings/status',
+  scanProgress: 'clippings/scanProgress',
+  scanDiagnostics: 'clippings/scanDiagnostics',
 } as const;
 
 // ---- position.rs ----
@@ -39,6 +41,9 @@ export interface Range {
 export type RevealBehaviour = 'start of line' | 'start of todo' | 'end of todo';
 export type StatusBarMode = 'none' | 'total' | 'tags' | 'top three' | 'current file';
 export type ProblemsScope = 'none' | 'open files' | 'workspace';
+
+/** Where the progress of a full scan shows. The server reads an unknown name as `status bar`. */
+export type ScanProgressMode = 'none' | 'status bar' | 'notification' | 'tree' | 'all';
 export type ScanMode = 'workspace' | 'workspace only' | 'open files' | 'current file';
 export type UseBuiltInExcludes = 'none' | 'file excludes' | 'search excludes' | 'file and search excludes';
 
@@ -80,6 +85,7 @@ export interface General {
   tags: string[];
   showActivityBarBadge: boolean;
   problems: ProblemsScope;
+  showScanningProgress: ScanProgressMode;
 }
 
 export interface Highlights {
@@ -342,4 +348,118 @@ export interface StatusParams {
   viewTitle: string;
   hasSubTags: boolean;
   isEmpty: boolean;
+}
+
+/** How far the running full scan has come. Never sent after the status that ends it. */
+export interface ScanProgressParams {
+  /** Rises when a new scan replaces the old one and the counts restart. */
+  generation: number;
+  filesScanned: number;
+  filesWithTodos: number;
+  /** For display: relative to the deepest walked root, not a URI. */
+  currentFile: string | null;
+  elapsedMs: number;
+}
+
+// ---- scan_diagnostics.rs ----
+
+/** Why a full scan started. */
+export type ScanTrigger =
+  | 'startup'
+  | 'refresh'
+  | 'configuration'
+  | 'workspace folders'
+  | 'ignore file'
+  | 'git'
+  | 'periodic'
+  | 'watcher failure'
+  | 'recovery';
+export type ScanOutcome = 'completed' | 'cancelled' | 'failed' | 'superseded';
+export type ErrorSource = 'walk' | 'read' | 'scan' | 'configuration' | 'watcher';
+/** `client` is the editor's watcher, `notify` the server's own fallback. */
+export type WatcherKind = 'client' | 'notify' | 'none';
+
+export interface ScanRecord {
+  generation: number;
+  trigger: ScanTrigger;
+  startedAt: string;
+  /** The time so far while the scan runs. */
+  durationMs: number;
+  /** Absent while the scan runs. */
+  outcome?: ScanOutcome;
+  filesScanned: number;
+  filesWithTodos: number;
+  todos: number;
+  filesSkipped: number;
+  errorCount: number;
+}
+
+export interface ScanDiagnosticsRoots {
+  workspaceFolders: string[];
+  treeRoots: string[];
+  scanRoots: string[];
+  walkedRoots: string[];
+  fromRootFolder: boolean;
+}
+
+export interface ScanDiagnosticsWatcher {
+  kind: WatcherKind;
+  registered: boolean;
+}
+
+export interface ScanDiagnosticsState {
+  scanning: boolean;
+  interrupted: boolean;
+  needsScan: boolean;
+  error: string | null;
+  warnings: string[];
+}
+
+export interface ScanDiagnosticsIndex {
+  /** Files on disk that have todos. */
+  diskFiles: number;
+  diskTodos: number;
+  openDocuments: number;
+  admittedDocuments: number;
+  visibleTodos: number;
+}
+
+export interface ScanDiagnosticsScans {
+  current: ScanRecord | null;
+  last: ScanRecord | null;
+  completedScans: number;
+}
+
+export interface ScanDiagnosticsTimings {
+  lastViewBuildMs: number | null;
+  lastWalkMs: number | null;
+}
+
+export interface ScanDiagnosticsError {
+  at: string;
+  source: ErrorSource;
+  path: string | null;
+  message: string;
+}
+
+/** The server's part of the snapshot. Every home directory in it is already replaced with `~`. */
+export interface ScanDiagnosticsResult {
+  version: string;
+  protocolVersion: number;
+  instance: string;
+  pid: number;
+  os: string;
+  arch: string;
+  threads: number;
+  uptimeMs: number;
+  roots: ScanDiagnosticsRoots;
+  watcher: ScanDiagnosticsWatcher;
+  /** What the server runs on, which is not always what the client sent. */
+  settings: Settings;
+  state: ScanDiagnosticsState;
+  index: ScanDiagnosticsIndex;
+  scan: ScanDiagnosticsScans;
+  timings: ScanDiagnosticsTimings;
+  /** Oldest first. */
+  errors: ScanDiagnosticsError[];
 }

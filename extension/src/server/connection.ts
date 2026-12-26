@@ -19,18 +19,22 @@ import {
   type ExportResult,
   type Position,
   type Range,
+  type ScanDiagnosticsResult,
+  type ScanProgressParams,
   type Settings,
   type StatusParams,
   type StylesParams,
   type TreeChangedParams,
   type ViewNode,
 } from '../protocol';
+import type { ServerProcessInfo } from '../scanDiagnostics/snapshot';
 import { serverPathSetting } from './candidates';
 import { CrashHistory, GIVE_UP_MESSAGE } from './crashHistory';
 import { CrashPolicy } from './crashPolicy';
 import { locateServer } from './locate';
 import * as m from './messages';
-import { ResolutionError } from './resolve';
+import { ResolutionError, type Resolved } from './resolve';
+import { settleWithin } from './settle';
 
 /** How long a server may take to finish starting before it counts as a crash. */
 export const START_TIMEOUT_MS = 10_000;
@@ -101,6 +105,10 @@ export class ServerConnection implements vscode.Disposable {
   private disposed = false;
   /** Crashes and start failures across every client of this connection. */
   private readonly crashes = new CrashHistory();
+  /** The binary the last start resolved to; unset when it found none. */
+  private located: Resolved | undefined;
+  /** Why the last start failed; unset once a server runs. */
+  private lastStartError: string | undefined;
   /** `START_TIMEOUT_MS`; tests shorten it. */
   startTimeoutMs = START_TIMEOUT_MS;
   private readonly emitters = {
@@ -109,7 +117,9 @@ export class ServerConnection implements vscode.Disposable {
     treeChanged: new vscode.EventEmitter<TreeChangedParams>(),
     styles: new vscode.EventEmitter<StylesParams>(),
     decorations: new vscode.EventEmitter<DecorationsParams>(),
+    scanProgress: new vscode.EventEmitter<ScanProgressParams>(),
     running: new vscode.EventEmitter<void>(),
+    stopped: new vscode.EventEmitter<void>(),
     instance: new vscode.EventEmitter<string>(),
   };
   private instance: string | undefined;
@@ -117,10 +127,16 @@ export class ServerConnection implements vscode.Disposable {
   readonly onTreeChanged = this.emitters.treeChanged.event;
   readonly onStyles = this.emitters.styles.event;
   readonly onDecorations = this.emitters.decorations.event;
+  readonly onScanProgress = this.emitters.scanProgress.event;
   /** Fires with the notice when repeated crashes stop the automatic restarts. */
   readonly onGaveUp = this.emitters.gaveUp.event;
   /** Fires each time a server, new or restarted, is ready for requests. */
   readonly onRunning = this.emitters.running.event;
+  /**
+   * Fires when the current session is retired or its server stops running,
+   * so listeners drop state only a running server would have cleared.
+   */
+  readonly onStopped = this.emitters.stopped.event;
   /**
    * Fires before the first status of a new server instance, so listeners
    * discard their node, decoration and style state (spec 6.2).
@@ -148,6 +164,27 @@ export class ServerConnection implements vscode.Disposable {
   /** The server process ID, for tests. */
   get pid(): number | undefined {
     return this.session?.child?.pid;
+  }
+
+  /** What the scan diagnostics report about the server process. */
+  get processInfo(): ServerProcessInfo {
+    const { located } = this;
+    const child = this.session?.child;
+    return {
+      running: this.running,
+      // A session that gave up after repeated crashes still holds its last, dead process.
+      pid: child && !hasExited(child) ? (child.pid ?? null) : null,
+      binary: located
+        ? {
+            source: located.candidate.source,
+            path: located.candidate.path,
+            version: located.info.version,
+            target: located.info.target,
+          }
+        : null,
+      recentCrashes: this.crashes.count(Date.now()),
+      lastStartError: this.lastStartError ?? null,
+    };
   }
 
   /** Starts a server unless one is running or starting. Does nothing once disposed. */
@@ -224,9 +261,12 @@ export class ServerConnection implements vscode.Disposable {
     try {
       const located = await unlessAborted(locateServer(context, (msg) => log.info(msg)), signal);
       if (located === 'cancelled') return 'cancelled';
+      this.located = located;
       serverPath = located.candidate.path;
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
+      this.located = undefined;
+      this.lastStartError = message;
       log.error(message);
       void this.showError(message, err instanceof ResolutionError);
       return 'error';
@@ -240,6 +280,8 @@ export class ServerConnection implements vscode.Disposable {
       RUST_BACKTRACE: '1',
       CLIPPINGS_LOG: vscode.workspace.getConfiguration('clippings').get<string>('server.logLevel', 'info'),
     };
+    // What made the current start fail, when the process or `initialize` said.
+    let cause: string | undefined;
     // Called for the first start and for each restart after a crash.
     const serverOptions: ServerOptions = async () => {
       if (session.abandoned) throw new Error('The server connection was stopped.');
@@ -247,7 +289,10 @@ export class ServerConnection implements vscode.Disposable {
       void killProcess(previous);
       const child = spawn(serverPath, ['lsp'], { env, windowsHide: true });
       session.child = child;
-      child.on('error', (err) => log.error(`The server process failed: ${err.message}`));
+      child.on('error', (err) => {
+        cause = err.message;
+        log.error(`The server process failed: ${err.message}`);
+      });
       // A spawn that fails (ENOENT, EACCES) fails this start.
       await new Promise<void>((resolve, reject) => {
         child.once('spawn', resolve);
@@ -265,6 +310,7 @@ export class ServerConnection implements vscode.Disposable {
       clearTimeout(session.watchdog);
       if (settled || session.abandoned) return;
       settled = true;
+      this.lastStartError = cause ? `${reason} ${cause}` : reason;
       log.error(reason);
       if (waiting) waiting('failed');
       else this.afterStartFailure(session);
@@ -278,7 +324,10 @@ export class ServerConnection implements vscode.Disposable {
       documentSelector: documentSelector(settings.general.schemes),
       initializationOptions: () => ({ protocolVersion: PROTOCOL_VERSION, settings: this.host.settings() }),
       // Clippings reports a failed start itself, once.
-      initializationFailedHandler: () => false,
+      initializationFailedHandler: (error: unknown) => {
+        cause = error instanceof Error ? error.message : String(error);
+        return false;
+      },
       outputChannel: log,
       errorHandler: policy,
     };
@@ -300,6 +349,7 @@ export class ServerConnection implements vscode.Disposable {
     client.onNotification(m.TreeChanged, relay(this.emitters.treeChanged));
     client.onNotification(m.Styles, relay(this.emitters.styles));
     client.onNotification(m.Decorations, relay(this.emitters.decorations));
+    client.onNotification(m.ScanProgress, relay(this.emitters.scanProgress));
     client.onDidChangeState((e) => {
       clearTimeout(session.watchdog);
       // While starting, `start()` returns the client's own start promise. A
@@ -309,6 +359,7 @@ export class ServerConnection implements vscode.Disposable {
       if (session.abandoned) return;
       if (e.newState === State.Starting) {
         settled = false;
+        cause = undefined;
         const seconds = this.startTimeoutMs / 1000;
         session.watchdog = setTimeout(
           () => startFailed(`The server did not finish starting within ${seconds} s.`),
@@ -317,6 +368,7 @@ export class ServerConnection implements vscode.Disposable {
       }
       if (e.newState === State.StartFailed) startFailed('The server failed to start.');
       policy.setRunning(e.newState === State.Running);
+      if (e.oldState === State.Running && this.session === session) this.emitters.stopped.fire();
       if (e.newState === State.Running && this.session === session) this.onClientRunning(client);
     });
     this.session = session;
@@ -332,7 +384,8 @@ export class ServerConnection implements vscode.Disposable {
       // `initialize` failed or the connection closed under it: a start failure.
       settled = true;
       clearTimeout(session.watchdog);
-      log.error(`The server failed to start: ${String(err)}`);
+      this.lastStartError = `The server failed to start: ${String(err)}`;
+      log.error(this.lastStartError);
       await this.retire(session);
       return 'failed';
     } finally {
@@ -366,7 +419,10 @@ export class ServerConnection implements vscode.Disposable {
     session.retiring.abort();
     clearTimeout(session.watchdog);
     session.policy.abandon();
-    if (this.session === session) this.session = undefined;
+    if (this.session === session) {
+      this.session = undefined;
+      this.emitters.stopped.fire();
+    }
     const retired = (async () => {
       try {
         // Asks a running server to shut down; resolves at once for any other.
@@ -383,6 +439,7 @@ export class ServerConnection implements vscode.Disposable {
   }
 
   private onClientRunning(client: LanguageClient): void {
+    this.lastStartError = undefined;
     // Settings may have changed between `initialize` and now.
     this.notified(client.sendNotification(m.Configure, this.host.settings()));
     this.notified(client.sendNotification(m.ActiveEditor, { uri: this.host.activeUri() }));
@@ -450,6 +507,18 @@ export class ServerConnection implements vscode.Disposable {
     return untilRetired(this.session, this.session.client.sendRequest(m.Export, {}));
   }
 
+  /** The server's scan state, or why there is none. Never rejects. */
+  async scanDiagnostics(timeoutMs: number): Promise<ScanDiagnosticsResult | string> {
+    if (!this.running || !this.session) return 'not running';
+    try {
+      const sending = this.session.client.sendRequest(m.ScanDiagnostics, {});
+      const answer = await settleWithin(untilRetired(this.session, sending), timeoutMs);
+      return answer === 'timeout' ? `timed out after ${timeoutMs} ms` : answer;
+    } catch (err) {
+      return `request failed: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
   dispose(): void {
     this.disposed = true;
     this.trust.dispose();
@@ -491,13 +560,16 @@ function unlessAborted<T>(work: Promise<T>, signal: AbortSignal): Promise<T | 'c
   });
 }
 
+function hasExited(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
 /** Ends a server process that did not exit by itself: SIGTERM, then SIGKILL. */
 async function killProcess(child: ChildProcess | undefined): Promise<void> {
   // A process that never spawned has no ID and nothing to end.
   if (child?.pid === undefined) return;
-  const exited = () => child.exitCode !== null || child.signalCode !== null;
   for (const signal of ['SIGTERM', 'SIGKILL'] as const) {
-    if (exited()) return;
+    if (hasExited(child)) return;
     let onExit: (() => void) | undefined;
     const exit = new Promise<void>((resolve) => child.once('exit', (onExit = () => resolve())));
     child.kill(signal);

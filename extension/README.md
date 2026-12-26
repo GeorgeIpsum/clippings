@@ -12,6 +12,7 @@ A Rust language server does the scanning, indexing and tree building in its own 
 - A **status bar** count: the total, per tag, the top three tags, or the current file.
 - **Scan modes**: the whole workspace and open files, the workspace only, open files only, or the current file only.
 - **File watching**: changes on disk update the tree as they happen, including changes made outside the editor.
+- **Scan progress**: during a long scan the status bar, a notification or the view shows how many files have been scanned and which file the scan is on (`clippings.general.showScanningProgress`).
 - **Never-index list**: build output and dependency folders such as `node_modules`, `target` and `.next` are never scanned (`clippings.filtering.builtInExcludes`).
 - Optional comment-aware detection, whole-word tags and custom comment syntax per language.
 - Go to next and previous todo, reveal the current file in the tree, and export the tree to text or JSON.
@@ -40,6 +41,7 @@ The most used settings:
 | `clippings.filtering.builtInExcludes` | 25 build and dependency folders | folder names never scanned |
 | `clippings.tree.scanMode` | `workspace` | which files to scan |
 | `clippings.general.statusBar` | `none` | what the status bar shows |
+| `clippings.general.showScanningProgress` | `status bar` | where scan progress shows: `none`, `status bar`, `notification`, `tree` or `all` |
 | `clippings.general.problems` | `none` | show todos in the Problems panel: `open files` or `workspace` |
 | `clippings.server.path` | empty | a server binary to use instead of the bundled one |
 | `clippings.server.logLevel` | `info` | the server's log level in the Clippings output channel |
@@ -74,6 +76,8 @@ A universal package without a server also exists. It works only when `clippings.
 ## Troubleshooting
 
 Run **Clippings: Show Log** to open the Clippings output channel, and **Clippings: Restart Server** to restart the server. Set `clippings.server.logLevel` to `debug` for more detail.
+
+Run **Clippings: Export Scan Diagnostics** to open a JSON snapshot of the scan state: roots, the settings in effect, counts, timings and recent errors. Attach it to a bug report. It works when the server is not running, and nothing is sent anywhere. Paths under your home directory are shown with `~`, and the rest is not redacted, so read it before you share it.
 
 ## License
 

@@ -78,6 +78,7 @@ export const NEW_KEYS = [
   'regex.wholeWordByTag',
   'languages.customPatterns',
   'general.problems',
+  'general.showScanningProgress',
 ] as const;
 
 /** todo-tree settings with no Clippings equivalent; `general.debug` maps to a log level. */

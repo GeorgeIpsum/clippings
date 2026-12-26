@@ -13,7 +13,8 @@ Subcommands:
                             (watched-file bursts plus didChange edits),
                             after churn, repeated clippings/rescan, close.
   first-tree ROOT...        Footprint after the first tree, per root, for
-                            the scaling table.
+                            the scaling table. --progress MODE sets
+                            general.showScanningProgress.
   soak ROOT                 Many cycles of rescan, watched-file churn and
                             edits, sampled every N cycles (--no-writes:
                             rescans only).
@@ -289,7 +290,8 @@ class Client:
 
 
 def start_server(root: Path, hidden: bool, binary: Optional[Path] = None,
-                 env: Optional[dict] = None) -> tuple[subprocess.Popen, Client, dict]:
+                 env: Optional[dict] = None,
+                 progress: Optional[str] = None) -> tuple[subprocess.Popen, Client, dict]:
     """Starts the server: the release binary, or an instrumented example
     binary that runs the same loop without the `lsp` argument."""
     cmd = [str(BINARY), "lsp"] if binary is None else [str(binary)]
@@ -306,6 +308,8 @@ def start_server(root: Path, hidden: bool, binary: Optional[Path] = None,
         "general": {"tags": TAGS, "statusBar": "total"},
         "filtering": {"includeHiddenFiles": hidden},
     }
+    if progress is not None:
+        settings["general"]["showScanningProgress"] = progress
     c.send(
         {
             "id": 1,
@@ -638,7 +642,7 @@ def first_tree_only(args) -> dict:
         root = Path(os.path.expanduser(r)).resolve()
         runs = []
         for _ in range(args.runs):
-            proc, c, _ = start_server(root, args.hidden)
+            proc, c, _ = start_server(root, args.hidden, progress=args.progress)
             sampler = Sampler(proc.pid)
             sampler.start()
             ph = Phases(proc.pid, sampler, detail=False)
@@ -817,6 +821,8 @@ def main() -> int:
     f.add_argument("roots", nargs="+")
     f.add_argument("--hidden", action="store_true")
     f.add_argument("--runs", type=int, default=2)
+    f.add_argument("--progress", choices=["none", "status bar", "notification", "tree", "all"],
+                   help="general.showScanningProgress (not sent by default)")
     g = sub.add_parser("generate")
     g.add_argument("dir")
     g.add_argument("kind", choices=sorted(KINDS))

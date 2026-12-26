@@ -312,6 +312,10 @@ describe('server lifecycle', () => {
       await withTimeout('the start', connection.start());
       assert.deepEqual(host.errors, [GIVE_UP_MESSAGE]);
       assert.deepEqual(toasts, []);
+      const info = connection.processInfo;
+      assert.match(info.lastStartError ?? '', /exited while starting|failed to start/);
+      assert.deepEqual([info.running, info.pid, info.recentCrashes], [false, null, 5]);
+      assert.deepEqual([info.binary?.source, info.binary?.path, info.binary?.target], ['environment', fake, 'fake']);
     } finally {
       window.showErrorMessage = showErrorMessage;
       setServerPath(real);
@@ -407,6 +411,77 @@ describe('server lifecycle', () => {
     }
   });
 
+  it('reports no process ID once a crashing server is given up on', async function () {
+    if (process.platform === 'win32') this.skip();
+    this.timeout(60_000);
+    await withStubServer({ result: { capabilities: {} } }, async (connection) => {
+      let gaveUp = false;
+      connection.onGaveUp(() => (gaveUp = true));
+      await withTimeout('the start', connection.start());
+      for (let crash = 1; crash <= 5; crash++) {
+        const { running, pid, recentCrashes, lastStartError } = connection.processInfo;
+        assert.ok(pid, `a server process before crash ${crash}`);
+        assert.deepEqual([running, recentCrashes, lastStartError], [true, crash - 1, null]);
+        process.kill(pid, 'SIGKILL');
+        if (crash < 5) {
+          await waitFor(`a restart after crash ${crash}`, () => connection.running && connection.pid !== pid, [
+            connection.onRunning,
+          ]);
+        }
+      }
+      await waitFor('giving up', () => gaveUp, [connection.onGaveUp]);
+      // The connection can close just before Node reports the exit.
+      await waitFor('no process ID', () => connection.processInfo.pid === null, [onServerExit(connection)]);
+      const { running, recentCrashes } = connection.processInfo;
+      assert.deepEqual([running, recentCrashes], [false, 5]);
+    });
+  });
+
+  it('reports why the server refused to start', async function () {
+    if (process.platform === 'win32') this.skip();
+    this.timeout(60_000);
+    const error = { code: -32603, message: 'no usable workspace' };
+    await withStubServer({ error }, async (connection) => {
+      await withTimeout('the start', connection.start());
+      const { running, recentCrashes, lastStartError } = connection.processInfo;
+      assert.match(lastStartError ?? '', /failed to start.*no usable workspace/);
+      assert.deepEqual([running, recentCrashes], [false, 5]);
+    });
+  });
+
+  it('reports why no server was found', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'clippings-none-'));
+    const missing = join(dir, 'missing');
+    const real = process.env['CLIPPINGS_SERVER_PATH'];
+    const host = testHost();
+    // Nothing bundled, and no lookup on PATH.
+    const context = { ...host.context, extensionPath: dir, extensionMode: vscode.ExtensionMode.Production };
+    const connection = new ServerConnection({ ...host, context });
+    try {
+      process.env['CLIPPINGS_SERVER_PATH'] = missing;
+      await withTimeout('the start', connection.start());
+      const { running, pid, binary, recentCrashes, lastStartError } = connection.processInfo;
+      assert.ok(lastStartError?.includes(`CLIPPINGS_SERVER_PATH (${missing})`), String(lastStartError));
+      assert.deepEqual([running, pid, binary, recentCrashes], [false, null, null, 0]);
+    } finally {
+      setServerPath(real);
+      connection.dispose();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('gives up on a scan diagnostics request that a running server does not answer', async function () {
+    if (process.platform === 'win32') this.skip();
+    this.timeout(60_000);
+    await withStubServer({ result: { capabilities: {} } }, async (connection) => {
+      await withTimeout('the start', connection.start());
+      assert.equal(connection.running, true);
+      const answer = await withTimeout('the diagnostics', connection.scanDiagnostics(50), 5000);
+      assert.equal(answer, 'timed out after 50 ms');
+      assert.equal(connection.running, true);
+    });
+  });
+
   it('starts on the defaults with a warning when a setting has the wrong type', async () => {
     const s = api.test.server;
     const instance = s.status()?.instance;
@@ -441,10 +516,11 @@ describe('server lifecycle', () => {
 });
 
 /**
- * A server that answers `initialize` and ignores everything else, `shutdown`
- * included. Given a file path, it appends each method it receives there.
+ * A server that answers `initialize` with `answer`, a JSON-RPC `result` or
+ * `error`, and ignores everything else, `shutdown` included. Given a file
+ * path, it appends each method it receives there.
  */
-const SLOW_TO_STOP_SERVER = `
+const stubServer = (answer: object) => `
 const received = process.argv[2];
 let buffer = Buffer.alloc(0);
 process.stdin.on('data', (chunk) => {
@@ -458,12 +534,44 @@ process.stdin.on('data', (chunk) => {
     buffer = buffer.subarray(end + 4 + length);
     if (received) require('fs').appendFileSync(received, message.method + '\\n');
     if (message.method === 'initialize') {
-      const body = JSON.stringify({ jsonrpc: '2.0', id: message.id, result: { capabilities: {} } });
+      const body = JSON.stringify({ jsonrpc: '2.0', id: message.id, ...${JSON.stringify(answer)} });
       process.stdout.write('Content-Length: ' + Buffer.byteLength(body) + '\\r\\n\\r\\n' + body);
     }
   }
 });
 `;
+
+const SLOW_TO_STOP_SERVER = stubServer({ result: { capabilities: {} } });
+
+/** Runs `test` with a new connection, not yet started, whose server is a `stubServer`. */
+async function withStubServer(answer: object, test: (connection: ServerConnection) => Promise<void>): Promise<void> {
+  const dir = mkdtempSync(join(tmpdir(), 'clippings-fake-'));
+  const script = join(dir, 'server.js');
+  writeFileSync(script, stubServer(answer));
+  const real = process.env['CLIPPINGS_SERVER_PATH'];
+  const connection = new ServerConnection(testHost());
+  try {
+    process.env['CLIPPINGS_SERVER_PATH'] = fakeServer(dir, [
+      `ELECTRON_RUN_AS_NODE=1 exec '${process.execPath}' '${script}'`,
+    ]);
+    await test(connection);
+  } finally {
+    setServerPath(real);
+    await withTimeout('the stop', connection.stop());
+    connection.dispose();
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+/** Fires when the connection's current server process exits. */
+function onServerExit(connection: ServerConnection): vscode.Event<void> {
+  return (listener) => {
+    const child = connection['session']?.child;
+    const exited = () => listener();
+    child?.once('exit', exited);
+    return { dispose: () => child?.off('exit', exited) };
+  };
+}
 
 /** Writes an executable fake server that passes the probe, then runs `lsp` for `clippings lsp`. */
 function fakeServer(dir: string, lsp: string[]): string {

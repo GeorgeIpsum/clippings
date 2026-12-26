@@ -59,6 +59,11 @@ impl Documents {
     pub fn uris(&self) -> Vec<String> {
         self.docs.keys().cloned().collect()
     }
+    /// Open documents, and how many of them are admitted.
+    pub fn counts(&self) -> (usize, usize) {
+        let admitted = self.docs.values().filter(|d| d.admitted).count();
+        (self.docs.len(), admitted)
+    }
 }
 
 #[cfg(test)]

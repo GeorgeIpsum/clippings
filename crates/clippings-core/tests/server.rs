@@ -1,12 +1,13 @@
 //! Protocol integration tests (spec section 12.4): the real server loop over
 //! an in-memory connection.
 
-use clippings_core::fs::NativeFs;
+use clippings_core::fs::{Fs, NativeFs};
 use clippings_core::server::main_loop::run;
 use clippings_core::uri::file_uri;
 use lsp_server::{Connection, Message, Notification, Request, RequestId};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -34,14 +35,13 @@ impl Client {
     }
 
     fn start_with(root: &Path, options: Value, dynamic: bool) -> Client {
+        Self::start_fs(root, options, dynamic, Arc::new(NativeFs))
+    }
+
+    fn start_fs(root: &Path, options: Value, dynamic: bool, fs: Arc<dyn Fs>) -> Client {
         let (server, conn) = Connection::memory();
-        let thread = std::thread::spawn(move || {
-            run(
-                server,
-                Arc::new(NativeFs),
-                Arc::new(|n| std::env::var(n).ok()),
-            )
-        });
+        let thread =
+            std::thread::spawn(move || run(server, fs, Arc::new(|n| std::env::var(n).ok())));
         let mut c = Client {
             conn,
             thread: Some(thread),
@@ -173,6 +173,33 @@ fn labels(children: &Value) -> Vec<String> {
         .iter()
         .map(|n| n["label"].as_str().unwrap().to_string())
         .collect()
+}
+
+/// A native file system whose reads of `.ts` files wait while `closed`. Only
+/// the walk reads those here, so the scheduler never blocks.
+struct GateFs {
+    closed: AtomicBool,
+}
+
+impl Fs for GateFs {
+    fn read(&self, path: &Path) -> std::io::Result<Vec<u8>> {
+        while path.extension().is_some_and(|e| e == "ts") && self.closed.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        NativeFs.read(path)
+    }
+    fn len(&self, path: &Path) -> std::io::Result<u64> {
+        NativeFs.len(path)
+    }
+    fn open(&self, path: &Path) -> std::io::Result<Box<dyn std::io::Read + Send>> {
+        NativeFs.open(path)
+    }
+    fn exists(&self, path: &Path) -> bool {
+        NativeFs.exists(path)
+    }
+    fn is_dir(&self, path: &Path) -> bool {
+        NativeFs.is_dir(path)
+    }
 }
 
 fn workspace() -> (tempfile::TempDir, PathBuf) {
@@ -394,6 +421,31 @@ fn a_setting_of_the_wrong_type_starts_on_the_defaults_with_a_warning() {
 }
 
 #[test]
+fn an_unknown_progress_mode_keeps_the_rest_of_the_configuration() {
+    let (_t, root) = workspace();
+    // The fixture is src/a.ts "// TODO alpha" and b.ts "// FIXME beta". On the
+    // defaults both show.
+    let mut s = settings();
+    s["general"] = json!({ "showScanningProgress": "bogus", "tags": ["FIXME"] });
+    let mut c = Client::start(&root, s, true);
+    let status = c.expect("clippings/status", |s| s["scanning"] == false);
+    assert_eq!(
+        status["warnings"],
+        json!([]),
+        "not an unreadable configuration"
+    );
+    c.expect("clippings/treeChanged", |_| true);
+    let top = c.children(None);
+    let root_id = top["nodes"][0]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        labels(&c.children(Some(&root_id))),
+        vec!["b.ts"],
+        "the tags setting is in force, not the defaults"
+    );
+    c.shutdown();
+}
+
+#[test]
 fn a_nested_setting_of_the_wrong_type_names_its_full_path() {
     let (_t, root) = workspace();
     let mut c = Client::start(
@@ -604,4 +656,43 @@ fn a_version_1_client_is_rejected() {
         error.contains("protocol version mismatch: client Some(1), server 2"),
         "{error}"
     );
+}
+
+#[test]
+fn a_slow_scan_reports_progress_before_its_final_status_and_none_after() {
+    let (_t, root) = workspace();
+    let gate = Arc::new(GateFs {
+        closed: AtomicBool::new(true),
+    });
+    let options = json!({
+        "protocolVersion": clippings_core::PROTOCOL_VERSION, "settings": settings()
+    });
+    let mut c = Client::start_fs(&root, options, true, gate.clone());
+    let p = c.expect("clippings/scanProgress", |_| true);
+    let mut keys: Vec<_> = p.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "currentFile",
+            "elapsedMs",
+            "filesScanned",
+            "filesWithTodos",
+            "generation"
+        ]
+    );
+    assert_eq!(p["filesScanned"], 0);
+    let file = p["currentFile"].as_str().unwrap();
+    assert!(["b.ts", "src/a.ts"].contains(&file), "{file}");
+    gate.closed.store(false, Ordering::Relaxed);
+    c.expect("clippings/status", |s| s["scanning"] == false);
+    // `expect` forgot everything up to the final status. Three intervals
+    // later a round trip collects whatever the server sent since.
+    std::thread::sleep(Duration::from_millis(300));
+    c.children(None);
+    assert!(!c
+        .backlog
+        .iter()
+        .any(|m| matches(m, "clippings/scanProgress", &|_| true)));
+    c.shutdown();
 }

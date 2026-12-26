@@ -3,8 +3,9 @@
 
 import type * as vscode from 'vscode';
 import type { ApplySource } from './decorations/manager';
-import type { DecorationsParams, StatusParams, ViewNode } from './protocol';
+import type { DecorationsParams, ScanProgressParams, StatusParams, ViewNode } from './protocol';
 import type { PersistedViewState } from './state/viewState';
+import type { ShownProgress } from './status/controller';
 import type { StatusBarView } from './status/presentation';
 import type { TreePerf } from './tree/perf';
 import type { TestItem } from './tree/testItems';
@@ -17,6 +18,8 @@ export interface ServerHooks {
   readonly onRunning: vscode.Event<void>;
   /** Fires when repeated crashes stop the automatic restarts (spec 7.4). */
   readonly onGaveUp: vscode.Event<string>;
+  /** Ends the server; none runs until the next start or restart. */
+  stop(): Promise<void>;
   /** Shortens the start timeout (`START_TIMEOUT_MS`) so tests need not wait for it. */
   setStartTimeout(ms: number): void;
   status(): StatusParams | undefined;
@@ -31,6 +34,8 @@ export interface TreeHooks {
   readonly view: vscode.TreeView<string>;
   /** Fires whenever the provider asks VS Code to refetch. */
   readonly onDidChange: vscode.Event<unknown>;
+  /** Asks VS Code to refetch the whole tree, with no change on the server. */
+  refresh(): void;
   /** The provider's children of `parent` (top level when omitted), as tree items. */
   items(parent?: string): Promise<TestItem[]>;
   /** The current tree item epoch (spec 7.5). */
@@ -66,6 +71,14 @@ export interface TestHooks {
   contextKeys(): Readonly<Record<string, boolean | string>>;
   /** What the status bar item shows. */
   statusBar(): StatusBarView | undefined;
+  /** The scan progress held and the surfaces it shows on. */
+  scanProgress(): ShownProgress;
+  /** Presses the scan notification's Cancel, as its cancellation token would. */
+  cancelScanNotification(): void;
+  /** Applies a fake scanning status and `p`; `undefined` applies the last real status again. */
+  injectScanProgress(p: ScanProgressParams | undefined): void;
+  /** Delivers one progress message as the connection would, and nothing else. */
+  deliverScanProgress(p: ScanProgressParams): void;
   readonly decorations: DecorationHooks;
   readonly server: ServerHooks;
   readonly tree: TreeHooks;

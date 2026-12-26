@@ -61,13 +61,21 @@ fn write(path: &Path, text: &str) {
 }
 
 fn server(root: &Path, settings: Value, fs: Arc<dyn Fs>) -> (Server, Receiver<Message>) {
+    server_env(root, settings, fs, Arc::new(|_| None))
+}
+
+fn server_env(
+    root: &Path,
+    settings: Value,
+    fs: Arc<dyn Fs>,
+    env: Env,
+) -> (Server, Receiver<Message>) {
     let params: InitializeParams = serde_json::from_value(json!({
         "workspaceFolders": [{ "uri": file_uri(root), "name": "w" }],
         "initializationOptions": { "protocolVersion": 2, "settings": settings },
     }))
     .unwrap();
     let (tx, rx) = unbounded();
-    let env: Env = Arc::new(|_| None);
     (Server::new(tx, fs, env, &params), rx)
 }
 
@@ -111,11 +119,17 @@ fn next_walk(s: &Server) -> Work {
     }
 }
 
-fn walk(generation: u64, roots: Vec<PathBuf>, outcome: Result<WalkOutcome, String>) -> Work {
+fn walk(
+    generation: u64,
+    roots: Vec<PathBuf>,
+    outcome: Result<WalkOutcome, String>,
+    elapsed: Duration,
+) -> Work {
     Work::Walk {
         generation,
         roots,
         outcome,
+        elapsed,
     }
 }
 
@@ -176,11 +190,14 @@ fn events_in_pruned_directories_are_dropped_before_stat_or_rewalk() {
             (&root.join("src/c.ts"), p::FILE_CREATED),
         ],
     );
-    let answer = s.handle_request(Request::new(
-        RequestId::from(1),
-        method::CHILDREN.to_string(),
-        json!({ "parent": null }),
-    ));
+    let answer = s.handle_request(
+        Request::new(
+            RequestId::from(1),
+            method::CHILDREN.to_string(),
+            json!({ "parent": null }),
+        ),
+        started,
+    );
     assert!(answer.response_result.is_ok());
     assert!(
         started.elapsed() < Duration::from_secs(2),
@@ -246,7 +263,8 @@ fn ignore_file_events_rescan_only_when_they_can_matter() {
 fn file_events_during_a_walk_survive_its_application() {
     let (_t, root) = workspace();
     let (mut s, _rx) = server(&root, json!({}), Arc::new(NativeFs));
-    s.full_rescan();
+    let now = Instant::now();
+    s.full_rescan(ScanTrigger::Refresh, now);
     let w = next_walk(&s);
 
     write(&root.join("c.ts"), "// TODO created\n");
@@ -281,16 +299,21 @@ fn file_events_during_a_walk_survive_its_application() {
 
     // A new generation forgets paths touched during the one it replaced:
     // its walk started after those events, so it applies in full.
-    s.full_rescan();
+    s.full_rescan(ScanTrigger::Refresh, now);
     write(
         &root.join("e.ts"),
         "// TODO touched in the old generation\n",
     );
     events(&mut s, &[(&root.join("e.ts"), p::FILE_CREATED)]);
-    s.full_rescan();
+    s.full_rescan(ScanTrigger::Refresh, now);
     let generation = s.scan_generation;
     s.handle_work(
-        walk(generation, s.walked.clone(), fixed_outcome(vec![])),
+        walk(
+            generation,
+            s.walked.clone(),
+            fixed_outcome(vec![]),
+            Duration::ZERO,
+        ),
         Instant::now(),
     );
     assert_eq!(afters(&s, &root.join("e.ts")), None);
@@ -356,15 +379,17 @@ fn a_panicking_scan_keeps_the_documents_previous_state() {
 fn a_stale_walk_is_discarded() {
     let (_t, root) = workspace();
     let (mut s, _rx) = server(&root, json!({}), Arc::new(NativeFs));
+    let now = Instant::now();
     s.scan_generation = 1;
     s.scanning = true;
-    s.full_rescan();
+    s.full_rescan(ScanTrigger::Refresh, now);
     let ghost = root.join("ghost.ts");
     s.handle_work(
         walk(
             1,
             s.walked.clone(),
             fixed_outcome(vec![todo_file(ghost.clone(), "old")]),
+            Duration::ZERO,
         ),
         Instant::now(),
     );
@@ -376,6 +401,7 @@ fn a_stale_walk_is_discarded() {
             2,
             s.walked.clone(),
             fixed_outcome(vec![todo_file(ghost.clone(), "new")]),
+            Duration::ZERO,
         ),
         Instant::now(),
     );
@@ -387,20 +413,31 @@ fn a_stale_walk_is_discarded() {
 fn a_successful_walk_clears_a_walk_error() {
     let (_t, root) = workspace();
     let (mut s, _rx) = server(&root, json!({}), Arc::new(NativeFs));
-    s.full_rescan();
+    let now = Instant::now();
+    s.full_rescan(ScanTrigger::Refresh, now);
     let generation = s.scan_generation;
     s.handle_work(
-        walk(generation, s.walked.clone(), Err("walk failed".into())),
+        walk(
+            generation,
+            s.walked.clone(),
+            Err("walk failed".into()),
+            Duration::ZERO,
+        ),
         Instant::now(),
     );
     assert_eq!(
         s.last_status.as_ref().unwrap().error.as_deref(),
         Some("walk failed")
     );
-    s.full_rescan();
+    s.full_rescan(ScanTrigger::Refresh, now);
     let generation = s.scan_generation;
     s.handle_work(
-        walk(generation, s.walked.clone(), fixed_outcome(vec![])),
+        walk(
+            generation,
+            s.walked.clone(),
+            fixed_outcome(vec![]),
+            Duration::ZERO,
+        ),
         Instant::now(),
     );
     assert_eq!(s.last_status.as_ref().unwrap().error, None);
@@ -535,7 +572,7 @@ fn doc_afters(s: &Server, uri: &str) -> Vec<String> {
 
 /// Runs a full rescan to its end.
 fn rescan(s: &mut Server) {
-    s.full_rescan();
+    s.full_rescan(ScanTrigger::Refresh, Instant::now());
     let w = next_walk(s);
     s.handle_work(w, Instant::now());
 }
@@ -550,11 +587,14 @@ fn configure(s: &mut Server, settings: Value) {
 
 /// Paths from the top of the tree to the todos of `uri`.
 fn found(s: &mut Server, uri: &str) -> usize {
-    let r = s.handle_request(Request::new(
-        RequestId::from(1),
-        method::FIND.to_string(),
-        json!({ "uri": uri, "line": null }),
-    ));
+    let r = s.handle_request(
+        Request::new(
+            RequestId::from(1),
+            method::FIND.to_string(),
+            json!({ "uri": uri, "line": null }),
+        ),
+        Instant::now(),
+    );
     r.response_result.unwrap()["paths"]
         .as_array()
         .unwrap()
@@ -754,7 +794,7 @@ fn stop_scan_cancels_the_running_walk() {
     let (_t, root) = workspace();
     let (mut s, _rx) = server(&root, json!({}), Arc::new(NativeFs));
     let now = Instant::now();
-    s.full_rescan();
+    s.full_rescan(ScanTrigger::Refresh, now);
     let flag = s.cancel.clone();
     assert!(!flag.load(Ordering::Relaxed));
     s.handle_notification(notification(method::STOP_SCAN, json!({})), now);
@@ -774,6 +814,7 @@ fn stop_scan_cancels_the_running_walk() {
                 seen: vec![],
                 cancelled: true,
             }),
+            Duration::ZERO,
         ),
         now,
     );
@@ -957,15 +998,18 @@ fn navigation_resolves_an_untitled_document_as_its_scan_does() {
         "# TODO py\n// TODO not python\n# TODO again\n",
         Instant::now(),
     );
-    let r = s.handle_request(Request::new(
-        RequestId::from(1),
-        method::NAVIGATE.to_string(),
-        json!({
-            "uri": uri,
-            "positions": [{ "line": 0, "character": 0 }],
-            "direction": "next",
-        }),
-    ));
+    let r = s.handle_request(
+        Request::new(
+            RequestId::from(1),
+            method::NAVIGATE.to_string(),
+            json!({
+                "uri": uri,
+                "positions": [{ "line": 0, "character": 0 }],
+                "direction": "next",
+            }),
+        ),
+        Instant::now(),
+    );
     let ranges = r.response_result.unwrap()["ranges"].clone();
     assert_eq!(ranges[0]["start"]["line"], 2, "{ranges}");
 }
@@ -994,15 +1038,18 @@ fn disk_and_buffer_agree_for_a_custom_language_id() {
     open_as(&mut s, &uri, "plaintext", text, Instant::now());
     assert_eq!(doc_afters(&s, &uri), vec!["infra"]);
     let next = |s: &mut Server| {
-        let r = s.handle_request(Request::new(
-            RequestId::from(1),
-            method::NAVIGATE.to_string(),
-            json!({
-                "uri": uri,
-                "positions": [{ "line": 1, "character": 0 }],
-                "direction": "next",
-            }),
-        ));
+        let r = s.handle_request(
+            Request::new(
+                RequestId::from(1),
+                method::NAVIGATE.to_string(),
+                json!({
+                    "uri": uri,
+                    "positions": [{ "line": 1, "character": 0 }],
+                    "direction": "next",
+                }),
+            ),
+            Instant::now(),
+        );
         r.response_result.unwrap()["ranges"].clone()
     };
     let by_path = next(&mut s);
@@ -1439,7 +1486,7 @@ fn settle(s: &mut Server) {
 
 /// Walks the workspace, applies the result and runs the timers.
 fn walked(s: &mut Server) {
-    s.full_rescan();
+    s.full_rescan(ScanTrigger::Refresh, Instant::now());
     let w = next_walk(s);
     s.handle_work(w, Instant::now());
     settle(s);
@@ -2132,4 +2179,840 @@ fn severity_and_syntax_warnings_are_both_reported() {
     ] {
         assert!(warnings.iter().any(|w| w == expected), "{warnings:?}");
     }
+}
+
+#[test]
+fn each_trigger_is_recorded() {
+    let (_t, root) = workspace();
+    let now = Instant::now();
+    let trigger = |settings: Value, act: &dyn Fn(&mut Server)| {
+        let (mut s, _rx) = server(&root, settings, Arc::new(NativeFs));
+        act(&mut s);
+        s.current_scan.as_ref().map(|c| c.trigger)
+    };
+    let notify = |method: &'static str, params: Value| {
+        trigger(json!({}), &move |s| {
+            s.handle_notification(notification(method, params.clone()), now)
+        })
+    };
+
+    assert_eq!(
+        trigger(json!({}), &|s| s.start(now)),
+        Some(ScanTrigger::Startup)
+    );
+    assert_eq!(
+        notify(method::RESCAN, json!({})),
+        Some(ScanTrigger::Refresh)
+    );
+    assert_eq!(
+        notify(
+            method::CONFIGURE,
+            json!({ "regex": { "regex": "($TAGS)" } })
+        ),
+        Some(ScanTrigger::Configuration)
+    );
+    let added = json!([{ "uri": file_uri(&root.join("src")), "name": "src" }]);
+    assert_eq!(
+        notify(
+            method::DID_CHANGE_WORKSPACE_FOLDERS,
+            json!({ "event": { "added": added, "removed": [] } })
+        ),
+        Some(ScanTrigger::WorkspaceFolders)
+    );
+    assert_eq!(
+        trigger(json!({}), &|s| events(
+            s,
+            &[(&root.join(".gitignore"), p::FILE_CHANGED)]
+        )),
+        Some(ScanTrigger::IgnoreFile)
+    );
+    assert_eq!(
+        trigger(json!({}), &|s| {
+            s.git_heads.insert(root.clone(), "a".into());
+            let work = Work::Git {
+                folder: root.clone(),
+                head: Some("b".into()),
+            };
+            s.handle_work(work, now);
+        }),
+        Some(ScanTrigger::Git)
+    );
+    assert_eq!(
+        trigger(
+            json!({ "general": { "periodicRefreshInterval": 1 } }),
+            &|s| {
+                s.start(now);
+                s.tick(now + Duration::from_secs(60));
+            }
+        ),
+        Some(ScanTrigger::Periodic)
+    );
+    assert_eq!(
+        trigger(json!({}), &|s| s.handle_work(Work::Files(None), now)),
+        Some(ScanTrigger::WatcherFailure)
+    );
+    assert_eq!(
+        trigger(json!({}), &|s| s.recover(now)),
+        Some(ScanTrigger::Recovery)
+    );
+}
+
+#[test]
+fn the_finished_record_counts_come_from_the_outcome() {
+    let (_t, root) = workspace();
+    let (mut s, _rx) = server(&root, json!({}), Arc::new(NativeFs));
+    let now = Instant::now();
+    s.full_rescan(ScanTrigger::Refresh, now);
+    let generation = s.scan_generation;
+    // The real walk has ended, so its counters are final. Force them and the
+    // outcome apart: the record follows the outcome.
+    let _ = next_walk(&s);
+    for _ in 0..5 {
+        s.progress.file_scanned(0);
+    }
+    let files = vec![
+        todo_file(root.join("src/a.ts"), "alpha"),
+        todo_file(root.join("b.ts"), "beta"),
+    ];
+    s.handle_work(
+        walk(
+            generation,
+            s.walked.clone(),
+            fixed_outcome(files),
+            Duration::from_millis(43),
+        ),
+        now + Duration::from_millis(250),
+    );
+    let last = s.last_scan.clone().unwrap();
+    assert_eq!(
+        (last.generation, last.trigger, last.outcome),
+        (
+            generation,
+            ScanTrigger::Refresh,
+            Some(ScanOutcome::Completed)
+        )
+    );
+    assert_eq!(
+        (
+            last.duration_ms,
+            last.files_scanned,
+            last.files_with_todos,
+            last.todos
+        ),
+        (250, 2, 2, 2)
+    );
+    assert_eq!((last.files_skipped, last.error_count), (0, 0));
+    assert_eq!(last.started_at.len(), 20);
+    assert!(s.current_scan.is_none());
+    assert_eq!((s.completed_scans, s.last_walk_ms), (1, Some(43)));
+}
+
+#[test]
+fn cancelled_and_failed_scans_are_recorded() {
+    let (_t, root) = workspace();
+    let (mut s, _rx) = server(&root, json!({}), Arc::new(NativeFs));
+    let now = Instant::now();
+    s.full_rescan(ScanTrigger::Refresh, now);
+    let _ = next_walk(&s);
+    let cancelled = WalkOutcome {
+        files: vec![],
+        seen: vec![],
+        cancelled: true,
+    };
+    s.handle_work(
+        walk(
+            s.scan_generation,
+            s.walked.clone(),
+            Ok(cancelled),
+            Duration::ZERO,
+        ),
+        now,
+    );
+    let last = s.last_scan.clone().unwrap();
+    assert_eq!(last.outcome, Some(ScanOutcome::Cancelled));
+    assert_eq!(s.completed_scans, 0);
+
+    s.full_rescan(ScanTrigger::Refresh, now);
+    let _ = next_walk(&s);
+    s.handle_work(
+        walk(
+            s.scan_generation,
+            s.walked.clone(),
+            Err("scan panicked".into()),
+            Duration::ZERO,
+        ),
+        now,
+    );
+    let last = s.last_scan.clone().unwrap();
+    assert_eq!(last.outcome, Some(ScanOutcome::Failed));
+    assert_eq!(
+        (last.files_scanned, last.files_with_todos, last.todos),
+        (2, 2, 2),
+        "from the counters: a failed walk has no outcome to count"
+    );
+    assert_eq!(s.completed_scans, 0);
+    let e = s.errors.entries().pop().unwrap();
+    assert_eq!(
+        (e.source, e.path, e.message.as_str()),
+        (ErrorSource::Scan, None, "scan panicked")
+    );
+}
+
+#[test]
+fn a_superseding_scan_records_superseded() {
+    let (_t, root) = workspace();
+    let (mut s, _rx) = server(&root, json!({}), Arc::new(NativeFs));
+    let now = Instant::now();
+    s.full_rescan(ScanTrigger::Refresh, now);
+    let old = s.scan_generation;
+    s.progress.issue(ErrorSource::Read, None, "denied".into());
+    s.full_rescan(ScanTrigger::Configuration, now + Duration::from_millis(30));
+    let last = s.last_scan.clone().unwrap();
+    assert_eq!(
+        (last.generation, last.outcome, last.duration_ms),
+        (old, Some(ScanOutcome::Superseded), 30)
+    );
+    assert_eq!(last.error_count, 1, "the old scan's counters");
+    assert_eq!(s.errors.entries().len(), 1, "and its issues");
+    assert_eq!(s.current_scan.as_ref().unwrap().generation, old + 1);
+    s.handle_work(
+        walk(old, s.walked.clone(), fixed_outcome(vec![]), Duration::ZERO),
+        now,
+    );
+    assert_eq!(
+        s.last_scan.as_ref().unwrap().outcome,
+        Some(ScanOutcome::Superseded),
+        "a stale walk is still dropped"
+    );
+    assert!(s.current_scan.is_some());
+    assert_eq!(s.completed_scans, 0);
+}
+
+#[test]
+fn walk_issues_reach_the_error_log() {
+    let (_t, root) = workspace();
+    let (mut s, _rx) = server(&root, json!({}), Arc::new(NativeFs));
+    let now = Instant::now();
+    s.full_rescan(ScanTrigger::Refresh, now);
+    let _ = next_walk(&s);
+    let locked = root.join("locked.ts");
+    s.progress
+        .issue(ErrorSource::Read, Some(&locked), "denied".into());
+    s.handle_work(
+        walk(
+            s.scan_generation,
+            s.walked.clone(),
+            fixed_outcome(vec![]),
+            Duration::ZERO,
+        ),
+        now,
+    );
+    let e = s.errors.entries().pop().unwrap();
+    assert_eq!(
+        (e.source, e.path, e.message.as_str()),
+        (
+            ErrorSource::Read,
+            Some(locked.to_string_lossy().into_owned()),
+            "denied"
+        )
+    );
+    assert_eq!(s.last_scan.as_ref().unwrap().error_count, 1);
+}
+
+#[test]
+fn configuration_and_watcher_errors_are_logged_once() {
+    let (_t, root) = workspace();
+    let (mut s, _rx) = server(&root, json!({}), Arc::new(NativeFs));
+    let now = Instant::now();
+    let bad = json!({ "regex": { "regex": "(unclosed" } });
+    let status_only =
+        json!({ "regex": { "regex": "(unclosed" }, "general": { "statusBar": "total" } });
+    for settings in [bad.clone(), bad, status_only] {
+        s.handle_notification(notification(method::CONFIGURE, settings), now);
+    }
+    let from = |s: &Server, source: ErrorSource| -> Vec<ErrorEntry> {
+        let entries = s.errors.entries();
+        entries.into_iter().filter(|e| e.source == source).collect()
+    };
+    let logged = from(&s, ErrorSource::Configuration);
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    assert_eq!(logged[0].path, None);
+    assert!(logged[0].message.contains("(unclosed"), "{logged:?}");
+
+    // A warning is recorded when it first appears, as an error is.
+    let unreadable = json!({ "general": { "statusBar": 5 } });
+    for settings in [unreadable.clone(), unreadable] {
+        s.handle_notification(notification(method::CONFIGURE, settings), now);
+    }
+    let logged = from(&s, ErrorSource::Configuration);
+    assert_eq!(logged.len(), 2, "{logged:?}");
+    let warning = &logged[1].message;
+    assert!(
+        warning.starts_with("Invalid configuration, keeping the previous one"),
+        "{warning}"
+    );
+
+    s.handle_work(Work::Files(None), now);
+    assert_eq!(from(&s, ErrorSource::Watcher).len(), 1);
+
+    // With auto-refresh off the failure is still recorded, though no scan runs.
+    let off = json!({ "tree": { "autoRefresh": false } });
+    let (mut s, _rx) = server(&root, off, Arc::new(NativeFs));
+    s.handle_work(Work::Files(None), now);
+    assert_eq!(from(&s, ErrorSource::Watcher).len(), 1);
+
+    // A watcher that cannot start: its root does not exist.
+    let gone = root.join("gone");
+    let (mut s, _rx) = server(&gone, json!({}), Arc::new(NativeFs));
+    s.update_watchers();
+    assert!(s.notify.is_none());
+    let logged = from(&s, ErrorSource::Watcher);
+    assert_eq!(logged.len(), 1, "{logged:?}");
+    let gone = gone.to_string_lossy();
+    assert_eq!(logged[0].path.as_deref(), Some(&*gone));
+    assert!(!logged[0].message.contains(&*gone), "{logged:?}");
+}
+
+#[test]
+fn without_walked_roots_no_scan_record_is_kept() {
+    let params: InitializeParams = serde_json::from_value(json!({
+        "workspaceFolders": [],
+        "initializationOptions": { "protocolVersion": crate::PROTOCOL_VERSION, "settings": {} },
+    }))
+    .unwrap();
+    let (tx, _rx) = unbounded();
+    let mut s = Server::new(tx, Arc::new(NativeFs), Arc::new(|_| None), &params);
+    let now = Instant::now();
+    s.start(now);
+    assert!(s.current_scan.is_none(), "while the empty walk runs");
+    assert!(s.progress_due.is_none(), "nothing to report on");
+    let w = next_walk(&s);
+    s.handle_work(w, now);
+    assert!(!s.scanning);
+    assert!(s.current_scan.is_none() && s.last_scan.is_none());
+    assert_eq!(s.completed_scans, 0);
+}
+
+const fn ms(n: u64) -> Duration {
+    Duration::from_millis(n)
+}
+
+/// The params of every progress message in `rx`, which is drained.
+fn progress_messages(rx: &Receiver<Message>) -> Vec<Value> {
+    rx.try_iter()
+        .filter_map(|m| match m {
+            Message::Notification(n) if n.method == method::SCAN_PROGRESS => Some(n.params),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A server whose full scan started at the returned instant and whose walk
+/// has ended without being applied: both files are counted, and nothing else
+/// touches the counters.
+fn scanning(root: &Path, settings: Value) -> (Server, Receiver<Message>, Instant, Work) {
+    let (mut s, rx) = server(root, settings, Arc::new(NativeFs));
+    let now = Instant::now();
+    s.full_rescan(ScanTrigger::Refresh, now);
+    let w = next_walk(&s);
+    (s, rx, now, w)
+}
+
+#[test]
+fn no_progress_before_100_ms() {
+    let (_t, root) = workspace();
+    let (mut s, rx, now, _w) = scanning(&root, json!({}));
+    assert_eq!(s.next_deadline(), Some(now + PROGRESS_INTERVAL));
+    s.tick(now + ms(99));
+    assert!(progress_messages(&rx).is_empty());
+}
+
+#[test]
+fn one_message_per_due_tick_and_none_when_unchanged() {
+    let (_t, root) = workspace();
+    let (mut s, rx, now, _w) = scanning(&root, json!({}));
+    s.tick(now + ms(100));
+    let m = progress_messages(&rx);
+    assert_eq!(m.len(), 1);
+    let file = m[0]["currentFile"].as_str().unwrap().to_string();
+    assert!(file == "b.ts" || file == "src/a.ts", "{file}");
+    assert_eq!(
+        m[0],
+        json!({
+            "generation": s.scan_generation, "filesScanned": 2, "filesWithTodos": 2,
+            "currentFile": file, "elapsedMs": 100
+        })
+    );
+    assert_eq!(s.next_deadline(), Some(now + ms(200)));
+
+    s.tick(now + ms(200));
+    assert!(progress_messages(&rx).is_empty(), "nothing changed");
+    assert_eq!(s.next_deadline(), Some(now + ms(300)), "but still sampling");
+
+    s.progress.file_scanned(0);
+    s.tick(now + ms(300));
+    let m = progress_messages(&rx);
+    assert_eq!(m.len(), 1);
+    assert_eq!(
+        (&m[0]["filesScanned"], &m[0]["elapsedMs"]),
+        (&json!(3), &json!(300))
+    );
+    assert_eq!(
+        m[0]["currentFile"],
+        json!(file),
+        "keeps the last known file"
+    );
+
+    s.progress.start_file(&root.join("c.ts"));
+    s.tick(now + ms(400));
+    let m = progress_messages(&rx);
+    assert_eq!(m.len(), 1, "a new file alone is a change");
+    assert_eq!(
+        (&m[0]["filesScanned"], &m[0]["currentFile"]),
+        (&json!(3), &json!("c.ts"))
+    );
+}
+
+#[test]
+fn none_mode_sends_nothing_and_arms_no_timer() {
+    let (_t, root) = workspace();
+    let none = json!({ "general": { "showScanningProgress": "none" } });
+    let (mut s, rx, now, _w) = scanning(&root, none);
+    assert_eq!(s.next_deadline(), None);
+    s.tick(now + ms(1000));
+    assert!(progress_messages(&rx).is_empty());
+}
+
+#[test]
+fn no_progress_after_the_final_status() {
+    let (_t, root) = workspace();
+    let (mut s, rx, now, w) = scanning(&root, json!({}));
+    s.tick(now + ms(100));
+    s.handle_work(w, now + ms(150));
+    assert_eq!(
+        s.next_deadline(),
+        Some(now + ms(150) + VIEW_DELAY),
+        "only the view timer is left"
+    );
+    s.tick(now + ms(1000));
+    // The first message is the status that says the scan started.
+    let sent: Vec<Notification> = rx
+        .try_iter()
+        .filter_map(|m| match m {
+            Message::Notification(n) => Some(n),
+            _ => None,
+        })
+        .collect();
+    let progress: Vec<usize> = (0..sent.len())
+        .filter(|&i| sent[i].method == method::SCAN_PROGRESS)
+        .collect();
+    let ended = sent
+        .iter()
+        .position(|n| n.method == method::STATUS && n.params["scanning"] == false)
+        .unwrap();
+    assert_eq!(progress.len(), 1);
+    assert!(progress[0] < ended);
+}
+
+#[test]
+fn the_mode_can_change_during_a_scan_without_a_rescan() {
+    let (_t, root) = workspace();
+    let mode = |m: &str| json!({ "general": { "showScanningProgress": m } });
+    let (mut s, rx, now, _w) = scanning(&root, mode("none"));
+    let generation = s.scan_generation;
+    s.handle_notification(notification(method::CONFIGURE, mode("all")), now + ms(10));
+    assert_eq!(s.next_deadline(), Some(now + ms(110)));
+    assert_eq!(s.scan_generation, generation, "never starts a rescan");
+    s.tick(now + ms(110));
+    assert_eq!(progress_messages(&rx).len(), 1);
+    s.handle_notification(notification(method::CONFIGURE, mode("none")), now + ms(120));
+    assert_eq!(s.next_deadline(), None);
+    assert_eq!(s.scan_generation, generation);
+}
+
+#[test]
+fn an_idle_server_has_no_progress_timer() {
+    let (_t, root) = workspace();
+    let mode = |m: &str| json!({ "general": { "showScanningProgress": m } });
+    let (mut s, _rx) = server(&root, json!({}), Arc::new(NativeFs));
+    let now = Instant::now();
+    assert_eq!(s.next_deadline(), None, "never scanned");
+    s.handle_notification(notification(method::CONFIGURE, mode("all")), now);
+    assert_eq!(s.next_deadline(), None, "a mode change while idle");
+
+    let (mut s, _rx, now, w) = scanning(&root, json!({}));
+    s.handle_work(w, now + ms(20));
+    s.tick(now + ms(20) + VIEW_DELAY);
+    assert_eq!(s.next_deadline(), None, "scan applied and view built");
+}
+
+#[test]
+fn a_new_scan_restarts_the_counts() {
+    let (_t, root) = workspace();
+    let (mut s, rx, now, _w) = scanning(&root, json!({}));
+    s.tick(now + ms(100));
+    s.full_rescan(ScanTrigger::Refresh, now + ms(400));
+    let _ = next_walk(&s);
+    s.tick(now + ms(500));
+    let m = progress_messages(&rx);
+    assert_eq!(m.len(), 2);
+    assert_eq!(
+        (
+            &m[1]["generation"],
+            &m[1]["filesScanned"],
+            &m[1]["elapsedMs"]
+        ),
+        (&json!(s.scan_generation), &json!(2), &json!(100))
+    );
+    assert_ne!(m[0]["generation"], m[1]["generation"]);
+}
+
+/// The answer to a `clippings/scanDiagnostics` request received at `now`.
+fn scan_diagnostics(s: &mut Server, now: Instant) -> Value {
+    let r = s.handle_request(
+        Request::new(
+            RequestId::from(1),
+            method::SCAN_DIAGNOSTICS.to_string(),
+            json!({}),
+        ),
+        now,
+    );
+    r.response_result.unwrap()
+}
+
+#[test]
+fn scan_diagnostics_for_a_scanned_fixture() {
+    let (_t, root) = workspace();
+    let (mut s, _rx) = server(&root, json!({}), Arc::new(NativeFs));
+    let now = Instant::now();
+    s.start(now);
+    let w = next_walk(&s);
+    s.handle_work(w, now + ms(40));
+    s.tick(now + ms(40) + VIEW_DELAY);
+    let d = scan_diagnostics(&mut s, now + Duration::from_secs(81));
+    let mut keys: Vec<_> = d.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "arch",
+            "errors",
+            "index",
+            "instance",
+            "os",
+            "pid",
+            "protocolVersion",
+            "roots",
+            "scan",
+            "settings",
+            "state",
+            "threads",
+            "timings",
+            "uptimeMs",
+            "version",
+            "watcher"
+        ]
+    );
+    assert_eq!(d["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(d["protocolVersion"], crate::PROTOCOL_VERSION);
+    assert_eq!(d["instance"], json!(s.instance));
+    assert_eq!(
+        (&d["pid"], &d["uptimeMs"]),
+        (&json!(std::process::id()), &json!(81000))
+    );
+    assert_eq!(
+        (&d["os"], &d["arch"]),
+        (&json!(std::env::consts::OS), &json!(std::env::consts::ARCH))
+    );
+    assert!(d["threads"].as_u64().unwrap() >= 1);
+    let r = root.to_string_lossy();
+    assert_eq!(
+        d["roots"],
+        json!({
+            "workspaceFolders": [r], "treeRoots": [r], "scanRoots": [r],
+            "walkedRoots": [r], "fromRootFolder": false
+        })
+    );
+    assert_eq!(
+        d["watcher"],
+        json!({ "kind": "notify", "registered": true })
+    );
+    assert_eq!(
+        d["state"],
+        json!({
+            "scanning": false, "interrupted": false, "needsScan": false,
+            "error": null, "warnings": []
+        })
+    );
+    assert_eq!(
+        d["index"],
+        json!({
+            "diskFiles": 2, "diskTodos": 2, "openDocuments": 0,
+            "admittedDocuments": 0, "visibleTodos": 2
+        })
+    );
+    assert_eq!(d["scan"]["current"], Value::Null);
+    let last = &d["scan"]["last"];
+    assert_eq!(
+        (&last["trigger"], &last["outcome"], &last["filesScanned"]),
+        (&json!("startup"), &json!("completed"), &json!(2))
+    );
+    assert_eq!(d["scan"]["completedScans"], 1);
+    assert!(d["timings"]["lastWalkMs"].is_u64() && d["timings"]["lastViewBuildMs"].is_u64());
+    assert_eq!(d["errors"], json!([]));
+    assert_eq!(
+        d["settings"]["general"]["showScanningProgress"],
+        "status bar"
+    );
+}
+
+#[test]
+fn scan_diagnostics_with_client_watchers() {
+    let (_t, root) = workspace();
+    let params: InitializeParams = serde_json::from_value(json!({
+        "workspaceFolders": [{ "uri": file_uri(&root), "name": "w" }],
+        "capabilities": { "workspace": { "didChangeWatchedFiles": { "dynamicRegistration": true } } },
+        "initializationOptions": { "protocolVersion": crate::PROTOCOL_VERSION, "settings": { "tree": { "scanAtStartup": false } } },
+    }))
+    .unwrap();
+    let (tx, _rx) = unbounded();
+    let mut s = Server::new(tx, Arc::new(NativeFs), Arc::new(|_| None), &params);
+    let now = Instant::now();
+    s.start(now);
+    open(&mut s, &file_uri(&root.join("b.ts")), "// TODO\n", now);
+    open(&mut s, "other:/x.ts", "// TODO\n", now);
+    let d = scan_diagnostics(&mut s, now);
+    assert_eq!(
+        d["watcher"],
+        json!({ "kind": "client", "registered": true })
+    );
+    assert_eq!(
+        (
+            &d["index"]["openDocuments"],
+            &d["index"]["admittedDocuments"]
+        ),
+        (&json!(2), &json!(1)),
+        "a scheme that is not scanned is open but not admitted"
+    );
+}
+
+#[test]
+fn scan_diagnostics_without_a_startup_scan() {
+    let (_t, root) = workspace();
+    let (mut s, _rx) = server(
+        &root,
+        json!({ "tree": { "scanAtStartup": false } }),
+        Arc::new(NativeFs),
+    );
+    let now = Instant::now();
+    s.start(now);
+    let d = scan_diagnostics(&mut s, now);
+    assert_eq!(d["state"]["needsScan"], true);
+    assert_eq!(
+        d["scan"],
+        json!({ "current": null, "last": null, "completedScans": 0 })
+    );
+    assert_eq!(d["index"]["diskFiles"], 0);
+    assert_eq!(
+        d["timings"],
+        json!({ "lastViewBuildMs": null, "lastWalkMs": null })
+    );
+}
+
+#[test]
+fn scan_diagnostics_with_an_invalid_regex() {
+    let (_t, root) = workspace();
+    let (mut s, _rx) = server(
+        &root,
+        json!({ "regex": { "regex": "(unclosed" } }),
+        Arc::new(NativeFs),
+    );
+    let now = Instant::now();
+    s.start(now);
+    let d = scan_diagnostics(&mut s, now);
+    let error = d["state"]["error"].as_str().unwrap();
+    assert!(error.contains("(unclosed"), "{error}");
+    assert_eq!(d["errors"][0]["source"], "configuration");
+    assert_eq!(d["errors"][0]["message"], error);
+    assert_eq!(d["settings"]["regex"]["regex"], "(unclosed");
+}
+
+#[test]
+fn scan_diagnostics_during_a_scan_have_a_live_current_record() {
+    let (_t, root) = workspace();
+    let (mut s, _rx, now, _w) = scanning(&root, json!({}));
+    let d = scan_diagnostics(&mut s, now + ms(70));
+    let current = &d["scan"]["current"];
+    assert_eq!(
+        (
+            &d["state"]["scanning"],
+            &current["durationMs"],
+            &current["trigger"]
+        ),
+        (&json!(true), &json!(70), &json!("refresh"))
+    );
+    assert_eq!(current["filesScanned"], 2, "live counters");
+    assert!(current.get("outcome").is_none());
+}
+
+#[test]
+fn scan_diagnostics_show_the_home_directory_as_a_tilde() {
+    let (_t, root) = workspace();
+    let home = root.parent().unwrap().to_string_lossy().into_owned();
+    let settings = json!({ "general": { "exportPath": format!("{home}/out.txt") } });
+    let env: Env = Arc::new(move |n| (n == "HOME").then(|| home.clone()));
+    let (mut s, _rx) = server_env(&root, settings, Arc::new(NativeFs), env);
+    let d = scan_diagnostics(&mut s, Instant::now());
+    assert_eq!(d["uptimeMs"], 0, "not started");
+    let name = root.file_name().unwrap().to_string_lossy();
+    // The root keeps the platform's separator.
+    assert_eq!(
+        d["roots"]["walkedRoots"],
+        json!([format!("~{}{name}", std::path::MAIN_SEPARATOR)])
+    );
+    assert_eq!(d["settings"]["general"]["exportPath"], "~/out.txt");
+}
+
+// ---- Scan progress with the problems panel and detection ----
+
+/// Notifications sent so far, oldest first. Drains the channel.
+fn notifications(rx: &Receiver<Message>) -> Vec<Notification> {
+    rx.try_iter()
+        .filter_map(|m| match m {
+            Message::Notification(n) => Some(n),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The problems pass and the progress sample are separate timers: a running
+/// scan reports while an edited document publishes, and the pass that follows
+/// the walk brings no late progress.
+#[test]
+fn progress_and_problems_share_a_scan() {
+    let (_t, root) = workspace();
+    let (mut s, rx, now, w) = scanning(&root, problems_workspace());
+    let uri = file_uri(&root.join("open.ts"));
+    open(&mut s, &uri, "// TODO open\n", now + ms(60));
+    assert_eq!(s.next_deadline(), Some(now + ms(60)), "the decorations");
+    s.tick(now + ms(60));
+    assert_eq!(s.next_deadline(), Some(now + ms(100)), "then the sample");
+    s.tick(now + ms(100));
+    assert_eq!(
+        s.next_deadline(),
+        Some(now + ms(60) + VIEW_DELAY),
+        "then the view and the problems pass"
+    );
+    s.tick(now + ms(110));
+    assert!(s.problems_due.is_none(), "the pass ran during the scan");
+    let sent = notifications(&rx);
+    let count = |sent: &[Notification], m: &str| sent.iter().filter(|n| n.method == m).count();
+    assert_eq!(count(&sent, method::PUBLISH_DIAGNOSTICS), 1);
+    assert_eq!(count(&sent, method::SCAN_PROGRESS), 1);
+
+    s.handle_work(w, now + ms(150));
+    s.tick(now + ms(1000));
+    let sent = notifications(&rx);
+    assert_eq!(
+        count(&sent, method::PUBLISH_DIAGNOSTICS),
+        2,
+        "b.ts and a.ts"
+    );
+    assert_eq!(count(&sent, method::SCAN_PROGRESS), 0);
+    assert_eq!(s.next_deadline(), None);
+}
+
+#[test]
+fn one_configuration_can_turn_on_problems_and_progress_during_a_scan() {
+    let (_t, root) = workspace();
+    let general = |problems: &str, progress: &str| json!({ "general": { "problems": problems, "showScanningProgress": progress } });
+    let (mut s, rx, now, w) = scanning(&root, general("none", "none"));
+    assert_eq!(s.next_deadline(), None);
+    let generation = s.scan_generation;
+    s.handle_notification(
+        notification(method::CONFIGURE, general("workspace", "all")),
+        now,
+    );
+    assert_eq!(s.scan_generation, generation, "neither starts a rescan");
+    assert_eq!(s.problems_due, Some(now + VIEW_DELAY));
+    assert_eq!(s.progress_due, Some(now + PROGRESS_INTERVAL));
+    s.tick(now + ms(100));
+    assert_eq!(progress_messages(&rx).len(), 1);
+    s.handle_work(w, now + ms(150));
+    s.tick(now + ms(150) + VIEW_DELAY);
+    assert_eq!(published(&rx).len(), 2);
+}
+
+/// The hold on unopened files while the index refills does not silence the
+/// progress of the walk that refills it.
+#[test]
+fn a_recovery_scan_reports_progress_and_clears_no_problems() {
+    let (_t, root) = workspace();
+    let (mut s, rx, _b, _a) = walked_workspace(&root, problems_workspace());
+    let now = Instant::now();
+    s.recover(now);
+    let w = next_walk(&s);
+    s.tick(now + ms(100));
+    let sent = notifications(&rx);
+    assert!(sent.iter().any(|n| n.method == method::SCAN_PROGRESS));
+    assert!(!sent.iter().any(|n| n.method == method::PUBLISH_DIAGNOSTICS));
+    s.handle_work(w, now + ms(150));
+    s.tick(now + ms(1000));
+    assert_eq!(published(&rx), vec![], "the same todos as before");
+    let last = s.last_scan.as_ref().unwrap();
+    assert_eq!(
+        (last.trigger, last.outcome),
+        (ScanTrigger::Recovery, Some(ScanOutcome::Completed))
+    );
+}
+
+/// The snapshot shows the settings of the other features and every status
+/// warning. Its error log has the configuration warnings only: the cap of the
+/// problems panel is a limit, not something wrong with the configuration.
+#[test]
+fn scan_diagnostics_with_detection_and_problems_settings() {
+    let (_t, root) = workspace();
+    let mut settings = problems_workspace();
+    settings["highlights"]["customHighlight"] = json!({ "TODO": { "problemSeverity": "fatal" } });
+    settings["regex"] = json!({ "commentAware": true, "wholeWord": true });
+    settings["languages"] = json!({ "customPatterns": [{ "extensions": ["zz"] }, { "extensions": ["yy"], "lineComments": ["%%"] }] });
+    let (mut s, _rx) = server(&root, settings, Arc::new(NativeFs));
+    write(&root.join("a.yy"), "%% TODO custom\nTODO = 1\n");
+    let now = Instant::now();
+    s.start(now);
+    let w = next_walk(&s);
+    s.handle_work(w, now + ms(40));
+    let big = root.join("big.ts");
+    s.index.set_disk(big.clone(), many(big, 5001, 0).todos);
+    s.tick(now + ms(40) + VIEW_DELAY);
+
+    let d = scan_diagnostics(&mut s, now + ms(200));
+    let in_effect = &d["settings"];
+    assert_eq!(in_effect["general"]["problems"], "workspace");
+    assert_eq!(
+        in_effect["highlights"]["customHighlight"]["TODO"]["problemSeverity"],
+        "fatal"
+    );
+    assert_eq!(in_effect["regex"]["commentAware"], true);
+    assert_eq!(in_effect["regex"]["wholeWord"], true);
+    assert_eq!(
+        in_effect["languages"]["customPatterns"][1]["lineComments"],
+        json!(["%%"])
+    );
+    assert_eq!(
+        d["scan"]["last"]["todos"], 3,
+        "the custom syntax found one and left the assignment out"
+    );
+
+    let mut expected = warnings(&s);
+    assert_eq!(d["state"]["warnings"], json!(expected));
+    assert_eq!(expected.len(), 3, "{expected:?}");
+    expected.retain(|w| w != CAP_WARNING);
+    assert_eq!(expected.len(), 2);
+    let logged: Vec<_> = s.errors.entries();
+    assert!(logged
+        .iter()
+        .all(|e| e.source == ErrorSource::Configuration));
+    let logged: Vec<_> = logged.into_iter().map(|e| e.message).collect();
+    assert_eq!(logged, expected);
 }

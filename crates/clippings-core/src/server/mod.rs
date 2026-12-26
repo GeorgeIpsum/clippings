@@ -17,17 +17,22 @@ use crate::labels::unexpected_placeholder;
 use crate::navigate::navigate;
 use crate::pattern::{self, ScanPattern};
 use crate::problems::{cap_warning, diagnostics, fingerprint, severity_warnings, WORKSPACE_CAP};
+use crate::progress::{display_path, ScanProgress};
 use crate::protocol::{self as p, method, FileEvent, InitializeParams, StatusParams};
 use crate::roots::{resolve_roots, walked_roots, Roots};
+use crate::scan_diagnostics::{
+    redact_home, timestamp, ErrorEntry, ErrorLog, ErrorSource, IndexCounts, RootsInfo, ScanOutcome,
+    ScanRecord, ScanTrigger, Scans, StateInfo, Timings, WatcherInfo, WatcherKind,
+};
 use crate::scanner::{scan_file, scan_text};
-use crate::settings::{ProblemsScope, Settings, StatusBarMode};
+use crate::settings::{ProblemsScope, ScanProgressMode, Settings, StatusBarMode};
 use crate::status::summarize;
 use crate::styles::{colour_warnings, Resolver};
 use crate::uri::{file_uri, percent_decode, scheme, uri_to_path};
 use crate::view::delta::delta;
 use crate::view::export::{export_content, export_path};
 use crate::view::render::View;
-use crate::walker::{walk_and_scan, WalkOutcome};
+use crate::walker::{walk_and_scan_observed, WalkOutcome};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use lsp_server::{Message, Notification, Request, RequestId, Response};
 use serde::de::DeserializeOwned;
@@ -45,6 +50,8 @@ pub const VIEW_DELAY: Duration = Duration::from_millis(50);
 pub const EVENT_DELAY: Duration = Duration::from_millis(50);
 /// A buffer is rescanned for the tree after this long without edits.
 pub const BUFFER_DELAY: Duration = Duration::from_millis(150);
+/// A running full scan reports its progress at most this often.
+pub const PROGRESS_INTERVAL: Duration = Duration::from_millis(100);
 
 pub type Env = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
@@ -54,6 +61,8 @@ pub enum Work {
         generation: u64,
         roots: Vec<PathBuf>,
         outcome: Result<WalkOutcome, String>,
+        /// How long the walk itself took, measured on its thread.
+        elapsed: Duration,
     },
     Git {
         folder: PathBuf,
@@ -83,6 +92,14 @@ struct ProblemsPass {
     capped: bool,
     /// The first file the cap left out.
     cut: Option<PathBuf>,
+}
+
+/// The full scan that is running.
+struct RunningScan {
+    generation: u64,
+    trigger: ScanTrigger,
+    started: Instant,
+    started_at: String,
 }
 
 pub struct Server {
@@ -149,6 +166,23 @@ pub struct Server {
     /// Whether `regex.commentAware` was on with a custom regex at the last
     /// rebuild, so the log says so once per change and not on every rescan.
     comment_aware_ignored: bool,
+    /// Counters of the last full walk started.
+    progress: Arc<ScanProgress>,
+    /// Set only while a full scan runs and the client shows its progress.
+    progress_due: Option<Instant>,
+    /// The count and file last sent for the current scan.
+    sent_progress: Option<(u64, Option<String>)>,
+    /// `None` when no scan runs, or when it has no roots to walk.
+    current_scan: Option<RunningScan>,
+    last_scan: Option<ScanRecord>,
+    completed_scans: u64,
+    errors: ErrorLog,
+    last_walk_ms: Option<u64>,
+    last_view_build_ms: Option<u64>,
+    /// When `start` ran.
+    started: Option<Instant>,
+    /// What `send_status` last recorded as configuration errors.
+    noted: Vec<String>,
 }
 
 fn instance_id() -> String {
@@ -176,6 +210,10 @@ fn guarded<T>(uri: &str, what: &str, f: impl FnOnce() -> T) -> Option<T> {
 /// timer never fires.
 fn later(now: Instant, d: Duration) -> Option<Instant> {
     now.checked_add(d)
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
 fn folder_paths(folders: &[p::WorkspaceFolder]) -> Vec<PathBuf> {
@@ -266,6 +304,17 @@ impl Server {
             config_warning: None,
             syntax_warnings: Vec::new(),
             comment_aware_ignored: false,
+            progress: Arc::new(ScanProgress::new()),
+            progress_due: None,
+            sent_progress: None,
+            current_scan: None,
+            last_scan: None,
+            completed_scans: 0,
+            errors: ErrorLog::default(),
+            last_walk_ms: None,
+            last_view_build_ms: None,
+            started: None,
+            noted: Vec::new(),
         };
         s.rebuild_scan_state();
         s
@@ -300,9 +349,10 @@ impl Server {
     /// out before the first styles reset: a client discards its style
     /// generation when it sees a new instance, so the reset must follow it.
     pub fn start(&mut self, now: Instant) {
+        self.started = Some(now);
         self.update_watchers();
         if self.settings.tree.scan_at_startup {
-            self.full_rescan();
+            self.full_rescan(ScanTrigger::Startup, now);
         } else {
             self.needs_scan = true;
             self.send_status();
@@ -367,25 +417,85 @@ impl Server {
         } else {
             let tx = self.work_tx.clone();
             let canonical = watch::canonical_roots(&self.walked);
-            self.notify = watch::NotifyWatcher::new(&self.walked, move |mut e| {
+            let watcher = watch::NotifyWatcher::new(&self.walked, move |mut e| {
                 if let Some(events) = e.as_mut() {
                     watch::rebase_events(events, &canonical);
                 }
                 let _ = tx.send(Work::Files(e));
-            })
-            .ok();
+            });
+            self.notify = match watcher {
+                Ok(w) => Some(w),
+                Err(e) => {
+                    let (path, message) = watch::watch_issue(e);
+                    let message = format!("file watcher could not start: {message}");
+                    self.log_error(ErrorSource::Watcher, path.as_deref(), message);
+                    None
+                }
+            };
         }
     }
 
     /// A full rescan that also refreshes every open document.
-    fn rescan_all(&mut self, now: Instant) {
+    fn rescan_all(&mut self, trigger: ScanTrigger, now: Instant) {
         for uri in self.docs.uris() {
             self.rescan_buffer(&uri, now, true);
         }
-        self.full_rescan();
+        self.full_rescan(trigger, now);
     }
 
-    fn full_rescan(&mut self) {
+    fn log_error(&mut self, source: ErrorSource, path: Option<&Path>, message: String) {
+        self.errors.push(ErrorEntry {
+            at: timestamp(chrono::Utc::now()),
+            source,
+            path: path.map(|p| p.to_string_lossy().into_owned()),
+            message,
+        });
+    }
+
+    /// The running scan as a record: live counters, `duration_ms` up to
+    /// `now`, no outcome.
+    fn current_record(&self, now: Instant) -> Option<ScanRecord> {
+        let scan = self.current_scan.as_ref()?;
+        let counts = self.progress.counts();
+        Some(ScanRecord {
+            generation: scan.generation,
+            trigger: scan.trigger,
+            started_at: scan.started_at.clone(),
+            duration_ms: millis(now.saturating_duration_since(scan.started)),
+            outcome: None,
+            files_scanned: counts.scanned,
+            files_with_todos: counts.with_todos,
+            todos: counts.todos,
+            files_skipped: counts.skipped,
+            error_count: counts.error_count,
+        })
+    }
+
+    /// Moves the running scan, if one is recorded, to `last_scan` and its
+    /// issues to the error log. A walk that returned gives the file and todo
+    /// counts; without one they stay at the counters.
+    fn finish_scan(&mut self, outcome: ScanOutcome, walk: Option<&WalkOutcome>, now: Instant) {
+        for issue in self.progress.take_issues() {
+            self.log_error(issue.source, issue.path.as_deref(), issue.message);
+        }
+        let Some(mut record) = self.current_record(now) else {
+            return;
+        };
+        self.current_scan = None;
+        record.outcome = Some(outcome);
+        if let Some(o) = walk {
+            record.files_scanned = o.seen.len() as u64;
+            record.files_with_todos = o.files.len() as u64;
+            record.todos = o.files.iter().map(|f| f.todos.len() as u64).sum();
+        }
+        if outcome == ScanOutcome::Completed {
+            self.completed_scans += 1;
+        }
+        self.last_scan = Some(record);
+    }
+
+    fn full_rescan(&mut self, trigger: ScanTrigger, now: Instant) {
+        self.finish_scan(ScanOutcome::Superseded, None, now);
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::new(AtomicBool::new(false));
         self.scan_generation += 1;
@@ -393,20 +503,30 @@ impl Server {
         self.scanning = true;
         self.interrupted = false;
         self.needs_scan = false;
+        self.progress = Arc::new(ScanProgress::new());
+        self.current_scan = (!self.walked.is_empty()).then(|| RunningScan {
+            generation: self.scan_generation,
+            trigger,
+            started: now,
+            started_at: timestamp(chrono::Utc::now()),
+        });
+        self.arm_progress(now);
         let (generation, roots, core) = (
             self.scan_generation,
             self.walked.clone(),
             self.settings.core(),
         );
-        let (pattern, fs, cancel, tx) = (
+        let (pattern, fs, cancel, progress, tx) = (
             self.pattern.clone(),
             self.fs.clone(),
             self.cancel.clone(),
+            self.progress.clone(),
             self.work_tx.clone(),
         );
         std::thread::spawn(move || {
+            let started = Instant::now();
             let outcome = catch_unwind(AssertUnwindSafe(|| {
-                walk_and_scan(&core, &roots, &pattern, fs, &cancel)
+                walk_and_scan_observed(&core, &roots, &pattern, fs, &cancel, &progress)
             }))
             .map_err(|_| "scan panicked".to_string())
             .and_then(|r| r.map_err(|e| e.to_string()));
@@ -414,9 +534,48 @@ impl Server {
                 generation,
                 roots,
                 outcome,
+                elapsed: started.elapsed(),
             });
         });
         self.send_status();
+    }
+
+    /// Starts the progress timer afresh, or clears it when no scan is
+    /// recorded or the client shows no progress.
+    fn arm_progress(&mut self, now: Instant) {
+        self.sent_progress = None;
+        let shown = self.settings.general.show_scanning_progress != ScanProgressMode::None;
+        self.progress_due = (shown && self.current_scan.is_some())
+            .then(|| later(now, PROGRESS_INTERVAL))
+            .flatten();
+    }
+
+    /// Samples the running scan and sends what changed since the last sample.
+    fn send_progress(&mut self, now: Instant) {
+        let Some(scan) = &self.current_scan else {
+            return;
+        };
+        let counts = self.progress.counts();
+        let previous = self.sent_progress.as_ref();
+        // No file started since the last sample: the last one is still read.
+        let file = self
+            .progress
+            .take_current()
+            .map(|p| display_path(&p, &self.walked))
+            .or_else(|| previous.and_then(|(_, file)| file.clone()));
+        let sample = (counts.scanned, file);
+        if previous.unwrap_or(&(0, None)) == &sample {
+            return;
+        }
+        let params = p::ScanProgressParams {
+            generation: scan.generation,
+            files_scanned: counts.scanned,
+            files_with_todos: counts.with_todos,
+            current_file: sample.1.clone(),
+            elapsed_ms: millis(now.saturating_duration_since(scan.started)),
+        };
+        self.sent_progress = Some(sample);
+        self.send_notification(method::SCAN_PROGRESS, params);
     }
 
     fn reset_timers(&mut self, now: Instant) {
@@ -678,7 +837,7 @@ impl Server {
             }
         }
         if full {
-            self.full_rescan();
+            self.full_rescan(ScanTrigger::IgnoreFile, now);
         }
         self.schedule_view(now, false);
     }
@@ -691,6 +850,7 @@ impl Server {
             active_uri: active.as_deref(),
         };
         let files = self.index.effective(&ctx);
+        let started = Instant::now();
         let built = catch_unwind(AssertUnwindSafe(|| {
             View::build(&self.settings, &files, &self.roots.tree_roots)
         }));
@@ -699,6 +859,7 @@ impl Server {
             return;
         };
         let refresh = delta(&self.view, &new, std::mem::take(&mut self.whole_tree));
+        self.last_view_build_ms = Some(millis(started.elapsed()));
         self.view = new;
         if !refresh.is_empty() {
             self.send_notification(method::TREE_CHANGED, p::TreeChangedParams { refresh });
@@ -706,9 +867,13 @@ impl Server {
         self.send_status();
     }
 
-    fn send_status(&mut self) {
-        let active_path = self.active_uri.as_deref().and_then(uri_to_path);
-        let summary = summarize(&self.view, &self.settings, active_path.as_deref());
+    /// The error the status and the scan diagnostics show.
+    fn shown_error(&self) -> Option<String> {
+        self.error.clone().or_else(|| self.walk_error.clone())
+    }
+
+    /// The warnings the status and the scan diagnostics show.
+    fn warnings(&self) -> Vec<String> {
         let mut warnings = colour_warnings(&self.settings);
         warnings.extend(severity_warnings(&self.settings));
         if self.problems_capped {
@@ -726,12 +891,32 @@ impl Server {
         if !bad.is_empty() {
             warnings.push(format!("Unexpected placeholders ({})", bad.join(",")));
         }
+        warnings
+    }
+
+    fn send_status(&mut self) {
+        let active_path = self.active_uri.as_deref().and_then(uri_to_path);
+        let summary = summarize(&self.view, &self.settings, active_path.as_deref());
+        let warnings = self.warnings();
+        // The walk's error is recorded when the walk ends, not here. The cap
+        // of the problems panel is a limit, not a configuration error.
+        let cap = self.problems_capped.then(cap_warning);
+        let current: Vec<String> = self
+            .error
+            .iter()
+            .chain(warnings.iter().filter(|w| Some(*w) != cap.as_ref()))
+            .cloned()
+            .collect();
+        let noted = std::mem::replace(&mut self.noted, current.clone());
+        for message in current.into_iter().filter(|m| !noted.contains(m)) {
+            self.log_error(ErrorSource::Configuration, None, message);
+        }
         let status = StatusParams {
             instance: self.instance.clone(),
             scanning: self.scanning,
             interrupted: self.interrupted,
             needs_scan: self.needs_scan,
-            error: self.error.clone().or_else(|| self.walk_error.clone()),
+            error: self.shown_error(),
             warnings,
             status_bar: summary.status_bar,
             badge: summary.badge,
@@ -1008,7 +1193,7 @@ impl Server {
                 self.update_watchers();
             }
             self.readmit_documents(now);
-            self.rescan_all(now);
+            self.rescan_all(ScanTrigger::Configuration, now);
         }
         if changes.styles {
             self.style_generation += 1;
@@ -1039,6 +1224,9 @@ impl Server {
         }
         if changes.status {
             self.send_status();
+        }
+        if changes.progress {
+            self.arm_progress(now);
         }
     }
 
@@ -1126,7 +1314,7 @@ impl Server {
                 self.rebuild_scan_state();
                 self.update_watchers();
                 self.readmit_documents(now);
-                self.rescan_all(now);
+                self.rescan_all(ScanTrigger::WorkspaceFolders, now);
                 self.schedule_view(now, true);
             }
             method::CONFIGURE => match serde_path_to_error::deserialize::<_, Settings>(n.params) {
@@ -1157,13 +1345,88 @@ impl Server {
                     self.send_status();
                 }
             }
-            method::RESCAN => self.rescan_all(now),
+            method::RESCAN => self.rescan_all(ScanTrigger::Refresh, now),
             method::STOP_SCAN => self.cancel.store(true, Ordering::Relaxed),
             _ => {}
         }
     }
 
-    pub fn handle_request(&mut self, r: Request) -> Response {
+    /// A snapshot of the scan state, from what the scheduler already holds:
+    /// it reads no file and waits for nothing.
+    fn scan_diagnostics(&self, now: Instant) -> p::ScanDiagnosticsResult {
+        let paths = |ps: &[PathBuf]| -> Vec<String> {
+            ps.iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect()
+        };
+        let watcher = if self.dynamic_watchers {
+            WatcherInfo {
+                kind: WatcherKind::Client,
+                registered: self.registered,
+            }
+        } else if self.notify.is_some() {
+            WatcherInfo {
+                kind: WatcherKind::Notify,
+                registered: true,
+            }
+        } else {
+            WatcherInfo {
+                kind: WatcherKind::None,
+                registered: false,
+            }
+        };
+        let (disk_files, disk_todos) = self.index.disk_counts();
+        let (open_documents, admitted_documents) = self.docs.counts();
+        let visible = self.view.counts(&self.settings, |_| None, None);
+        p::ScanDiagnosticsResult {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            protocol_version: crate::PROTOCOL_VERSION,
+            instance: self.instance.clone(),
+            pid: std::process::id(),
+            os: std::env::consts::OS.to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            // As the walker picks its thread count.
+            threads: std::thread::available_parallelism().map_or(4, |n| n.get()),
+            uptime_ms: self
+                .started
+                .map_or(0, |s| millis(now.saturating_duration_since(s))),
+            roots: RootsInfo {
+                workspace_folders: paths(&self.folders),
+                tree_roots: paths(&self.roots.tree_roots),
+                scan_roots: paths(&self.roots.scan_roots),
+                walked_roots: paths(&self.walked),
+                from_root_folder: self.roots.from_root_folder,
+            },
+            watcher,
+            settings: self.settings.clone(),
+            state: StateInfo {
+                scanning: self.scanning,
+                interrupted: self.interrupted,
+                needs_scan: self.needs_scan,
+                error: self.shown_error(),
+                warnings: self.warnings(),
+            },
+            index: IndexCounts {
+                disk_files,
+                disk_todos,
+                open_documents,
+                admitted_documents,
+                visible_todos: visible.iter().map(|(_, n)| n).sum(),
+            },
+            scan: Scans {
+                current: self.current_record(now),
+                last: self.last_scan.clone(),
+                completed_scans: self.completed_scans,
+            },
+            timings: Timings {
+                last_view_build_ms: self.last_view_build_ms,
+                last_walk_ms: self.last_walk_ms,
+            },
+            errors: self.errors.entries(),
+        }
+    }
+
+    pub fn handle_request(&mut self, r: Request, now: Instant) -> Response {
         let id = r.id.clone();
         let ok = |v: serde_json::Value| Response::new_ok(id.clone(), v);
         let bad = |m: &str| {
@@ -1217,6 +1480,12 @@ impl Server {
                 let content = export_content(&self.view, self.settings.view().tags_only, &path);
                 ok(serde_json::to_value(p::ExportResult { path, content }).unwrap())
             }
+            method::SCAN_DIAGNOSTICS => {
+                let home = (self.env)("HOME").or_else(|| (self.env)("USERPROFILE"));
+                let mut v = serde_json::to_value(self.scan_diagnostics(now)).unwrap();
+                redact_home(&mut v, home.as_deref());
+                ok(v)
+            }
             _ => Response::new_err(
                 id.clone(),
                 lsp_server::ErrorCode::MethodNotFound as i32,
@@ -1231,11 +1500,22 @@ impl Server {
                 generation,
                 roots,
                 outcome,
+                elapsed,
             } => {
                 if generation != self.scan_generation {
                     return;
                 }
                 self.scanning = false;
+                self.progress_due = None;
+                if self.current_scan.is_some() {
+                    self.last_walk_ms = Some(millis(elapsed));
+                }
+                let ended = match &outcome {
+                    Ok(o) if o.cancelled => ScanOutcome::Cancelled,
+                    Ok(_) => ScanOutcome::Completed,
+                    Err(_) => ScanOutcome::Failed,
+                };
+                self.finish_scan(ended, outcome.as_ref().ok(), now);
                 let touched = std::mem::take(&mut self.touched);
                 match outcome {
                     Ok(o) => {
@@ -1254,7 +1534,10 @@ impl Server {
                             );
                         }
                     }
-                    Err(e) => self.walk_error = Some(e),
+                    Err(e) => {
+                        self.log_error(ErrorSource::Scan, None, e.clone());
+                        self.walk_error = Some(e);
+                    }
                 }
                 self.problems_hold = false;
                 self.schedule_view(now, false);
@@ -1266,7 +1549,7 @@ impl Server {
                     let changed = self.git_heads.get(&folder).is_some_and(|old| *old != h);
                     self.git_heads.insert(folder, h);
                     if changed {
-                        self.rescan_all(now);
+                        self.rescan_all(ScanTrigger::Git, now);
                     }
                 }
             }
@@ -1279,10 +1562,16 @@ impl Server {
             // Like any file event, an overflow updates the tree only with
             // auto-refresh on (spec 5.9).
             Work::Files(None) if self.settings.tree.auto_refresh => {
-                tracing::warn!("file watcher failed; rescanning");
-                self.rescan_all(now);
+                let message = "file watcher failed; rescanning";
+                tracing::warn!("{message}");
+                self.log_error(ErrorSource::Watcher, None, message.into());
+                self.rescan_all(ScanTrigger::WatcherFailure, now);
             }
-            Work::Files(None) => tracing::warn!("file watcher failed; auto-refresh is off"),
+            Work::Files(None) => {
+                let message = "file watcher failed; auto-refresh is off";
+                tracing::warn!("{message}");
+                self.log_error(ErrorSource::Watcher, None, message.into());
+            }
         }
     }
 
@@ -1294,6 +1583,7 @@ impl Server {
             self.events_due,
             self.git_due,
             self.periodic_due,
+            self.progress_due,
         ]
         .into_iter()
         .flatten()
@@ -1329,7 +1619,7 @@ impl Server {
             self.send_decorations(&uri);
         }
         if self.periodic_due.is_some_and(|d| d <= now) {
-            self.rescan_all(now);
+            self.rescan_all(ScanTrigger::Periodic, now);
             let minutes = self.settings.general.periodic_refresh_interval.max(1);
             self.periodic_due = later(now, Duration::from_secs(minutes.saturating_mul(60)));
         }
@@ -1354,6 +1644,10 @@ impl Server {
             self.problems_due = None;
             self.sync_problems(now);
         }
+        if self.progress_due.is_some_and(|d| d <= now) {
+            self.progress_due = later(now, PROGRESS_INTERVAL);
+            self.send_progress(now);
+        }
     }
 
     /// After a panic in a handler: the index may be half-updated, so drop it
@@ -1368,7 +1662,7 @@ impl Server {
                 }
             }
         }
-        self.full_rescan();
+        self.full_rescan(ScanTrigger::Recovery, now);
         self.problems_hold = true;
         self.schedule_view(now, true);
     }
