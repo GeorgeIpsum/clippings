@@ -144,7 +144,7 @@ mod tests {
 
     fn scan(s: &Settings, text: &str) -> Vec<Todo> {
         let p = build(&s.core()).unwrap();
-        scan_text(&p, text.as_bytes(), "a.ts")
+        scan_text(&p, text.as_bytes(), "a.ts", None)
     }
 
     /// Sets `customHighlight[name].problemSeverity`.

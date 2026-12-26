@@ -1457,7 +1457,7 @@ fn many(path: PathBuf, n: usize, muted: usize) -> FileResult {
     let text = "// TODO item\n".repeat(n) + &"// FIXME item\n".repeat(muted);
     let pattern = pattern::build(&crate::config::CoreConfig::default()).unwrap();
     FileResult {
-        todos: scan_text(&pattern, text.as_bytes(), &path.to_string_lossy()),
+        todos: scan_text(&pattern, text.as_bytes(), &path.to_string_lossy(), None),
         path,
     }
 }

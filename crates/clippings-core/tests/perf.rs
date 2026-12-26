@@ -204,7 +204,7 @@ fn problems_pass_for_10k_todos_in_1000_files_under_10ms() {
     let text: String = (0..10)
         .map(|i| format!("code();\n// TODO item {i}\n"))
         .collect();
-    let todos = scan_text(&p, text.as_bytes(), "a.ts");
+    let todos = scan_text(&p, text.as_bytes(), "a.ts", None);
     assert_eq!(todos.len(), 10);
     let paths: Vec<PathBuf> = (0..1000)
         .map(|i| PathBuf::from(format!("/w/d{}/f{i}.ts", i % 50)))
