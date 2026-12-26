@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
+use clippings_core::comments::SyntaxTable;
 use clippings_core::config::CoreConfig;
 use clippings_core::fs::NativeFs;
 use clippings_core::report::scan_report;
@@ -121,6 +122,10 @@ fn load_config(
     cfg.respect_ignore_files &= !no_ignore;
     cfg.comment_aware |= comment_aware;
     cfg.whole_word |= whole_word;
+    // Such an entry is skipped, which changes the results without failing.
+    for warning in SyntaxTable::new(&cfg).1 {
+        eprintln!("warning: {warning}");
+    }
     Ok(cfg)
 }
 

@@ -100,6 +100,32 @@ fn scan_comment_aware_and_whole_word_flags() {
 }
 
 #[test]
+fn an_unusable_custom_pattern_warns_on_stderr() {
+    let t = tempfile::tempdir().unwrap();
+    std::fs::write(t.path().join("a.ts"), "// TODO a\n").unwrap();
+    let cfg = t.path().join("c.json");
+    std::fs::write(
+        &cfg,
+        r#"{"customPatterns":[{"extensions":["zz"],"lineComments":[""]}]}"#,
+    )
+    .unwrap();
+    let out = bin()
+        .args(["scan", "--json", "--config"])
+        .arg(&cfg)
+        .arg(t.path())
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("warning: languages.customPatterns[0]"),
+        "{err}"
+    );
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["files"][0]["todos"][0]["after"], "a");
+}
+
+#[test]
 fn bad_regex_config_fails_cleanly() {
     let t = tempfile::tempdir().unwrap();
     let cfg = t.path().join("c.json");
