@@ -222,6 +222,7 @@ export function activate(context: vscode.ExtensionContext): ClippingsApi {
       tree: {
         view: treeView,
         onDidChange: provider.onDidChangeTreeData,
+        refresh: () => provider.refreshAll(),
         items: async (parent) => {
           const ids = await provider.getChildren(parent);
           return ids.map((id) => testItem(id, provider.getTreeItem(id)));

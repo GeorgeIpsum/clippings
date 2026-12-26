@@ -7,7 +7,7 @@ import { NEEDS_SCAN_MESSAGE } from '../commands/scan';
 import type { ScanProgressMode, ScanProgressParams, StatusParams } from '../protocol';
 import type { Prompts } from '../ui/prompts';
 import { OnceNotice, statusBarView, type StatusBarView } from './presentation';
-import { progressMessage, progressSurfaces } from './progress';
+import { progressMessage, progressSurfaces, VIEW_MESSAGE_GAP_MS } from './progress';
 import { ProgressNotification } from './progressNotification';
 
 /** The progress held and where it shows, for the tests. */
@@ -27,6 +27,12 @@ export class StatusController implements vscode.Disposable {
   private status: StatusParams | undefined;
   /** The latest progress of the running scan. */
   private latest: ScanProgressParams | undefined;
+  /** The generation of the scan the view's message shows, if it shows one. */
+  private scanInView: number | undefined;
+  /** When the view's message was last set, as `performance.now()`. */
+  private viewMessageAt = 0;
+  /** Shows the progress that came too soon after the last message, when no later one does. */
+  private viewTimer: NodeJS.Timeout | undefined;
   private readonly notification = new ProgressNotification(
     () => void vscode.commands.executeCommand('clippings.stopScan'),
   );
@@ -105,11 +111,38 @@ export class StatusController implements vscode.Disposable {
 
     const surfaces = progressSurfaces(mode);
     const progress = status.scanning ? latest : undefined;
-    if (progress && surfaces.tree) this.view.message = `Scanning... ${progressMessage(progress)}`;
-    else this.view.message = status.needsScan && !status.scanning ? NEEDS_SCAN_MESSAGE : undefined;
+    this.renderViewMessage(status, surfaces.tree ? progress : undefined);
 
     if (progress && surfaces.notification) this.notification.report(progressMessage(progress), progress.elapsedMs);
     else this.notification.close();
+  }
+
+  /** Sets the view's message, no more often than VS Code can take it (`VIEW_MESSAGE_GAP_MS`). */
+  private renderViewMessage(status: StatusParams, progress: ScanProgressParams | undefined): void {
+    if (progress && progress.generation === this.scanInView) {
+      const wait = this.viewMessageAt + VIEW_MESSAGE_GAP_MS - performance.now();
+      if (wait > 0) {
+        // The server is silent while the walk is stuck on one file, so no later message may come.
+        this.viewTimer ??= setTimeout(() => {
+          this.viewTimer = undefined;
+          this.render();
+        }, wait);
+        return;
+      }
+    }
+    this.clearViewTimer();
+    this.scanInView = progress?.generation;
+    const idle = status.needsScan && !status.scanning ? NEEDS_SCAN_MESSAGE : undefined;
+    const message = progress ? `Scanning... ${progressMessage(progress)}` : idle;
+    // Setting even the same message restarts VS Code's debounce.
+    if (message === this.view.message) return;
+    this.view.message = message;
+    this.viewMessageAt = performance.now();
+  }
+
+  private clearViewTimer(): void {
+    clearTimeout(this.viewTimer);
+    this.viewTimer = undefined;
   }
 
   private async showError(message: string): Promise<void> {
@@ -118,6 +151,7 @@ export class StatusController implements vscode.Disposable {
   }
 
   dispose(): void {
+    this.clearViewTimer();
     this.notification.close();
     this.item.dispose();
   }

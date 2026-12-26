@@ -210,6 +210,86 @@ describe('scan progress surfaces', () => {
     }
   });
 
+  it('updates the view message at most every 300 ms, and the other surfaces every time', async () => {
+    const at = (elapsedMs: number, generation = 1) =>
+      api.test.deliverScanProgress({ ...p, generation, filesScanned: elapsedMs, elapsedMs });
+    const message = () => api.test.tree.view.message;
+    const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+    try {
+      await setSetting('general.showScanningProgress', 'all');
+      const start = performance.now();
+      api.test.injectScanProgress({ ...p, filesScanned: 600 });
+      const first = 'Scanning... 600 files · src/app.ts';
+      assert.equal(message(), first);
+      at(700);
+      at(800);
+      assert.equal(message(), first, 'held back');
+      assert.equal(bar()?.text, 'Clippings: Scanning... 800 files');
+      // The walk is stuck on one file: no more progress comes to show the last one.
+      while (message() === first && performance.now() - start < 5000) await sleep(10);
+      assert.equal(message(), 'Scanning... 800 files · src/app.ts', 'the held back progress shows on its own');
+      assert.ok(performance.now() - start >= 300, 'not before the gap has passed');
+      at(100, 2);
+      assert.equal(message(), 'Scanning... 100 files · src/app.ts', 'a new scan shows at once');
+      await setSetting('general.showScanningProgress', 'none');
+      assert.equal(message(), undefined);
+      at(200, 2);
+      await setSetting('general.showScanningProgress', 'tree');
+      assert.equal(message(), 'Scanning... 200 files · src/app.ts', 'a mode switch shows at once');
+      at(300, 2);
+      api.test.injectScanProgress(undefined);
+      assert.equal(message(), undefined);
+      await sleep(400);
+      assert.equal(message(), undefined, 'held back progress does not outlive its scan');
+    } finally {
+      await reset();
+    }
+  });
+
+  // VS Code debounces a tree view's refreshes and messages together (200 ms,
+  // restarted by each), so a message set on every progress holds refreshes
+  // back until the scan ends.
+  for (const mode of ['status bar', 'tree']) {
+    it(`lets the tree refresh while progress keeps arriving in ${mode} mode`, async () => {
+      const perf = api.test.tree.perf;
+      let ticks: NodeJS.Timeout | undefined;
+      try {
+        await setSetting('general.showScanningProgress', mode);
+        await vscode.commands.executeCommand('clippings-view.focus');
+        await waitFor('a visible view', () => api.test.tree.view.visible, [api.test.tree.view.onDidChangeVisibility]);
+        const start = performance.now();
+        let delivered = 0;
+        api.test.injectScanProgress({ ...p, elapsedMs: 0 });
+        const stopped = new Promise<void>((resolve) => {
+          ticks = setInterval(() => {
+            const elapsedMs = performance.now() - start;
+            api.test.deliverScanProgress({ ...p, filesScanned: ++delivered, elapsedMs });
+            if (elapsedMs >= 3000) {
+              clearInterval(ticks);
+              resolve();
+            }
+          }, 100);
+        });
+        let refreshed = false;
+        // Well into the scan, past any refresh from before it.
+        const requested = new Promise((resolve) => setTimeout(resolve, 1000)).then(async () => {
+          perf.reset();
+          // Not through the server, whose status would end the injected scan.
+          api.test.tree.refresh();
+          await perf.whenItems(1);
+          refreshed = true;
+        });
+        await stopped;
+        assert.equal(shown().progress?.filesScanned, delivered, 'every progress was applied');
+        assert.equal(refreshed, true, 'the tree refreshed before the progress stopped');
+        await requested;
+      } finally {
+        clearInterval(ticks);
+        await reset();
+      }
+    });
+  }
+
   it('shows all three, and nothing in none', async () => {
     try {
       await setSetting('general.showScanningProgress', 'all');

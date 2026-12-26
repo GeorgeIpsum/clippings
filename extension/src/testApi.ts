@@ -34,6 +34,8 @@ export interface TreeHooks {
   readonly view: vscode.TreeView<string>;
   /** Fires whenever the provider asks VS Code to refetch. */
   readonly onDidChange: vscode.Event<unknown>;
+  /** Asks VS Code to refetch the whole tree, with no change on the server. */
+  refresh(): void;
   /** The provider's children of `parent` (top level when omitted), as tree items. */
   items(parent?: string): Promise<TestItem[]>;
   /** The current tree item epoch (spec 7.5). */

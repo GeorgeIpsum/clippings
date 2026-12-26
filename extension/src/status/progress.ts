@@ -5,6 +5,14 @@ import type { ScanProgressMode, ScanProgressParams } from '../protocol';
 /** A scan shorter than this never opens a notification. */
 export const NOTIFICATION_DELAY_MS = 500;
 
+/**
+ * The least time between two updates of the view's message. VS Code
+ * sends a tree view's messages and refreshes through one 200 ms debounce that
+ * each of them restarts, so updating at every progress message, 100 ms apart,
+ * would freeze the message and hold back tree refreshes until the scan ends.
+ */
+export const VIEW_MESSAGE_GAP_MS = 300;
+
 export interface ProgressSurfaces {
   statusBar: boolean;
   notification: boolean;
