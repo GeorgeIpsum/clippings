@@ -177,13 +177,24 @@ describe('manifest', () => {
     ]);
   });
 
-  it('declares 39 commands in the Clippings category', () => {
+  it('declares 40 commands in the Clippings category', () => {
     const commands = manifest.contributes.commands;
-    assert.equal(commands.length, 39);
-    assert.equal(new Set(commands.map((c) => c.command)).size, 39);
+    assert.equal(commands.length, 40);
+    assert.equal(new Set(commands.map((c) => c.command)).size, 40);
     for (const c of commands) {
       assert.ok(c.command.startsWith('clippings.'), c.command);
       assert.equal(c.category, 'Clippings', c.command);
+    }
+  });
+
+  it('declares Export Scan Diagnostics for the palette only', () => {
+    const id = 'clippings.exportScanDiagnostics';
+    assert.deepEqual(
+      manifest.contributes.commands.find((c) => c.command === id),
+      { command: id, title: 'Export Scan Diagnostics', category: 'Clippings', icon: '$(output)' },
+    );
+    for (const [menu, items] of Object.entries(manifest.contributes.menus)) {
+      assert.ok(!items.some((i) => i.command === id), menu);
     }
   });
 

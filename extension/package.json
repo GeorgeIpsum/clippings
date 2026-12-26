@@ -544,6 +544,12 @@
         "command": "clippings.showLog",
         "title": "Show Log",
         "category": "Clippings"
+      },
+      {
+        "command": "clippings.exportScanDiagnostics",
+        "title": "Export Scan Diagnostics",
+        "category": "Clippings",
+        "icon": "$(output)"
       }
     ],
     "configuration": [

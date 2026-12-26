@@ -7,6 +7,7 @@ import { registerFilterCommands } from './commands/filters';
 import { registerGoToCommands } from './commands/goTo';
 import { registerNavigationCommands } from './commands/navigation';
 import { registerScanCommands } from './commands/scan';
+import { registerScanDiagnostics } from './commands/scanDiagnostics';
 import { needsRestart, registerServerCommands } from './commands/server';
 import { registerSettingCommands } from './commands/settings';
 import { registerStatusBarCommand } from './commands/statusBar';
@@ -18,7 +19,7 @@ import { SettingWriter } from './config/writes';
 import { ContextKeys } from './context/apply';
 import { contextValues } from './context/keys';
 import { DecorationManager } from './decorations/manager';
-import { registerExport } from './export/documents';
+import { ExportDocuments, registerExport } from './export/documents';
 import { IconFiles } from './icons/files';
 import { IconResolver } from './icons/resolver';
 import { invalidIcons } from './icons/svg';
@@ -87,6 +88,8 @@ export function activate(context: vscode.ExtensionContext): ClippingsApi {
   const writer = new SettingWriter(prompts);
   const statusController = new StatusController(treeView, prompts, scanProgressMode(sync.current));
   sync.onPush(() => statusController.setMode(scanProgressMode(sync.current)));
+  const exportDocuments = new ExportDocuments();
+  const manifest = context.extension.packageJSON as { version: string };
   const iconWarnings = new OnceNotice();
   const checkIcons = () => {
     const bad = invalidIcons(sync.current);
@@ -110,7 +113,13 @@ export function activate(context: vscode.ExtensionContext): ClippingsApi {
     ...registerFilterCommands({ store, sync, cache, prompts, writer }),
     ...registerSettingCommands(writer, prompts),
     ...registerGoToCommands(server),
-    ...registerExport(server),
+    ...registerExport(server, exportDocuments),
+    ...registerScanDiagnostics({
+      server,
+      documents: exportDocuments,
+      settings: () => sync.current,
+      version: manifest.version,
+    }),
     statusController,
     registerStatusBarCommand({ sync, writer, prompts, view: treeView }),
     ...registerScanCommands(server),
@@ -172,7 +181,6 @@ export function activate(context: vscode.ExtensionContext): ClippingsApi {
   void server.start();
   void importer.offer();
 
-  const manifest = context.extension.packageJSON as { version: string };
   return {
     version: manifest.version,
     test: {
