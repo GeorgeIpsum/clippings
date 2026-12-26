@@ -16,6 +16,7 @@ export function registerScanDiagnostics(deps: {
   version: string;
 }): vscode.Disposable[] {
   const { server, documents, settings, version } = deps;
+  let runs = 0;
   return [
     vscode.commands.registerCommand('clippings.exportScanDiagnostics', async () => {
       const answer = await server.scanDiagnostics(SCAN_DIAGNOSTICS_TIMEOUT_MS);
@@ -47,7 +48,9 @@ export function registerScanDiagnostics(deps: {
         server: answer,
         home: homedir(),
       });
-      const uri = exportUri(`/${snapshotName(now)}`);
+      // Two runs in one second share a name. The query keeps their documents
+      // apart: VS Code would show the first one's content for both.
+      const uri = exportUri(`/${snapshotName(now)}`).with({ query: String(++runs) });
       documents.set(uri, JSON.stringify(snapshot, null, 2));
       const document = await vscode.workspace.openTextDocument(uri);
       await vscode.window.showTextDocument(document, { preview: true });

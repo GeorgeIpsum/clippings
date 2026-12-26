@@ -46,6 +46,14 @@ describe('export scan diagnostics', () => {
     assert.equal(snapshot.server?.scan.last?.outcome, 'completed');
   });
 
+  it('opens a new document on each run, also within one second', async () => {
+    const first = await exported();
+    const second = await exported();
+    assert.notEqual(second.document.uri.toString(), first.document.uri.toString());
+    const uptime = (s: Snapshot) => s.server?.uptimeMs ?? 0;
+    assert.ok(uptime(second.snapshot) > uptime(first.snapshot), 'the second document holds the second answer');
+  });
+
   it('still opens a document when the server is stopped', async () => {
     await api.test.server.stop();
     try {
