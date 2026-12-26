@@ -139,6 +139,21 @@ describe('scan diagnostics', () => {
       assert.equal(homeRelative(same, h), same);
     }
     assert.equal(homeRelative('/Users/g/x', '/'), '/Users/g/x');
+    // Globs from the view state use slashes, and Debug-formatted messages double the backslashes.
+    for (const home of ['C:\\Users\\g', 'C:/Users/g', 'C:\\Users\\g\\']) {
+      for (const [text, want] of [
+        ['C:/Users/g/src/**/*', '~/src/**/*'],
+        ['c:/Users/g', '~'],
+        ['C:\\Users\\g\\src', '~\\src'],
+        [String.raw`invalid glob "C:\\Users\\g\\{a"`, String.raw`invalid glob "~\\{a"`],
+        ['C:/Users/gina/x', 'C:/Users/gina/x'],
+        [String.raw`C:\\Users\\gina`, String.raw`C:\\Users\\gina`],
+        ['D:/Users/g/x', 'D:/Users/g/x'],
+      ]) {
+        assert.equal(homeRelative(text, home), want, `home ${home}`);
+      }
+    }
+    assert.equal(homeRelative('\\Users\\g\\x', h), '\\Users\\g\\x', 'a Unix home matches exactly');
   });
 
   it('names the document by local date and time', () => {

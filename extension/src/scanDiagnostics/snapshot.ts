@@ -117,7 +117,8 @@ const NAME_CHAR = /[\p{Alphabetic}\p{N}_.-]/u;
  * Replaces the home directory with `~` wherever a path in `text` starts with
  * it. The same rule as `home_relative` in `scan_diagnostics.rs`: a longer name
  * (`/Users/gina` against `/Users/g`) or a longer path (`/mnt/Users/g`) is not
- * the home directory, and a drive letter matches in either case.
+ * the home directory, and a Windows home matches with either separator and in
+ * either case of its drive letter.
  */
 export function homeRelative(text: string, home: string): string {
   const base = home.replace(/[/\\]+$/, '');
@@ -147,10 +148,25 @@ function firstChar(text: string): string {
   return code === undefined ? '' : String.fromCodePoint(code);
 }
 
-/** `text` after a leading `home`, comparing a drive letter without case. */
+/**
+ * `text` after a leading `home`. A Windows home (`C:\...`) matches its drive
+ * letter in either case, and each of its separators matches `/`, `\` or the
+ * `\\` of a Debug-formatted path. Everything else matches exactly.
+ */
 function stripHome(text: string, home: string): string | undefined {
-  const matches = /^[a-z]:/i.test(home)
-    ? text.slice(0, 1).toLowerCase() === home.slice(0, 1).toLowerCase() && text.startsWith(home.slice(1), 1)
-    : text.startsWith(home);
-  return matches ? text.slice(home.length) : undefined;
+  if (!/^[a-z]:/i.test(home)) return text.startsWith(home) ? text.slice(home.length) : undefined;
+  if (text.charAt(0).toLowerCase() !== home.charAt(0).toLowerCase()) return undefined;
+  let at = 1;
+  for (const c of home.slice(1)) {
+    if (c === '/' || c === '\\') {
+      if (text.startsWith('\\\\', at)) at += 2;
+      else if (text[at] === '/' || text[at] === '\\') at += 1;
+      else return undefined;
+    } else if (text.startsWith(c, at)) {
+      at += c.length;
+    } else {
+      return undefined;
+    }
+  }
+  return text.slice(at);
 }

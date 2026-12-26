@@ -195,8 +195,8 @@ pub fn timestamp(t: DateTime<Utc>) -> String {
 
 /// Replaces each occurrence of `home` in `text` with `~`. An occurrence is a
 /// whole path prefix: `/Users/g` is found in `/Users/g/x` and inside a
-/// message, but not in `/Users/gina` or `/mnt/Users/g`. The letter of a
-/// Windows drive matches in either case.
+/// message, but not in `/Users/gina` or `/mnt/Users/g`. A Windows home matches
+/// with either separator and in either case of its drive letter.
 pub fn home_relative(text: &str, home: Option<&str>) -> String {
     let home = home.unwrap_or_default().trim_end_matches(['/', '\\']);
     if home.chars().count() < 2 {
@@ -238,18 +238,21 @@ fn is_name_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '-' | '.')
 }
 
-/// `text` after a leading `home`, comparing a drive letter without case.
+/// `text` after a leading `home`. A Windows home (`C:\...`) matches its drive
+/// letter in either case, and each of its separators matches `/`, `\` or the
+/// `\\` of a Debug-formatted path. Everything else matches exactly.
 fn strip_home<'a>(text: &'a str, home: &str) -> Option<&'a str> {
-    if let [drive, b':', ..] = home.as_bytes() {
-        if drive.is_ascii_alphabetic() {
-            let first = text.as_bytes().first()?;
-            return first
-                .eq_ignore_ascii_case(drive)
-                .then(|| text[1..].strip_prefix(&home[1..]))
-                .flatten();
-        }
-    }
-    text.strip_prefix(home)
+    let drive = match home.as_bytes() {
+        [drive, b':', ..] if drive.is_ascii_alphabetic() => char::from(*drive),
+        _ => return text.strip_prefix(home),
+    };
+    let rest = text.strip_prefix(|c: char| c.eq_ignore_ascii_case(&drive))?;
+    home.chars().skip(1).try_fold(rest, |rest, c| match c {
+        '/' | '\\' => rest
+            .strip_prefix(r"\\")
+            .or_else(|| rest.strip_prefix(['/', '\\'])),
+        _ => rest.strip_prefix(c),
+    })
 }
 
 #[cfg(test)]
@@ -270,6 +273,33 @@ mod tests {
             home_relative(r"c:\Users\g\src", Some(r"C:\Users\g")),
             r"~\src",
             "drive letter case"
+        );
+    }
+
+    /// Globs from the view state use slashes, and Debug-formatted messages
+    /// double the backslashes.
+    #[test]
+    fn home_relative_matches_a_windows_home_with_any_separator() {
+        for home in [r"C:\Users\g", "C:/Users/g", "C:\\Users\\g\\"] {
+            for (text, want) in [
+                ("C:/Users/g/src/**/*", "~/src/**/*"),
+                ("c:/Users/g", "~"),
+                (r"C:\Users\g\src", r"~\src"),
+                (
+                    r#"invalid glob "C:\\Users\\g\\{a""#,
+                    r#"invalid glob "~\\{a""#,
+                ),
+                ("C:/Users/gina/x", "C:/Users/gina/x"),
+                (r"C:\\Users\\gina", r"C:\\Users\\gina"),
+                ("D:/Users/g/x", "D:/Users/g/x"),
+            ] {
+                assert_eq!(home_relative(text, Some(home)), want, "home {home}");
+            }
+        }
+        assert_eq!(
+            home_relative(r"\Users\g\x", Some("/Users/g")),
+            r"\Users\g\x",
+            "a Unix home matches exactly"
         );
     }
 
